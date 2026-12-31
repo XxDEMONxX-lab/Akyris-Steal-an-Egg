@@ -1281,12 +1281,13 @@ local function grabEgg(egg)
     return false
 end
 
-local function placeSpot(center)
+-- Pen-relative spot: the game places eggs relative to the plot origin, so a
+-- small offset is what both the remote and the module expect.
+local function placeSpot()
     local radius = getNumber("PlaceRadius", 16)
     local angle = math.random() * math.pi * 2
     local distance = math.random() * radius
-    local offset = Vector3.new(math.cos(angle) * distance, 2, math.sin(angle) * distance)
-    return CFrame.new(center + offset)
+    return CFrame.new(math.cos(angle) * distance, -0.5, math.sin(angle) * distance)
 end
 
 local function placedEggs()
@@ -1314,7 +1315,7 @@ local function placeOwned()
     local count = 0
     for uid in pairs(owned) do
         if not placed[uid] and count < 12 then
-            local cframe = placeSpot(center)
+            local cframe = placeSpot()
             local ok = eggPlace(uid, cframe, cframe)
             if ok then
                 count = count + 1
