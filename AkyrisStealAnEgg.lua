@@ -1,18 +1,26 @@
 --[[
-    Akyris Steal an Egg — v1.0
-    Roblox executor script for "Steal an Egg" style games, built on the
+    Akyris Steal an Egg — v2.0
+    Client script for the Roblox game "Steal An Egg"
+    (place 107778070777162 · universe 10563114921), built on the
     Akyris Hub UI framework (https://github.com/XxDEMONxX-lab/Akyris-UI).
 
-    Features
-      • Auto Steal loop (walk or teleport, grab, carry, deposit)
-      • Auto Hatch / Auto Sell / Auto Claim side tasks
-      • Egg radar, egg ESP (billboard + highlight), target list
-      • Player ESP, WalkSpeed, JumpPower, Infinite Jump, Noclip
-      • Anti-AFK, Fullbright / No Fog, Rejoin, Server Hop
-      • Akyris Settings tab (64 themes, JSON configs, keybinds) + Changelog
+    Game loop it automates
+      • Stand on your treadmill to gain Speed
+      • Run to the best biome your Speed unlocks and carry an egg out
+      • Bring it home, plant it in your pen, hatch it into a pet
+      • Equip the best pet, upgrade base and treadmill, repeat
 
-    Everything that touches the game world is name/prompt driven, so the
-    detection filters in the Eggs tab can be tuned for the exact game build.
+    Features
+      • Auto Farm (biome pick by Speed, egg pick by distance/rarity, carry, home, plant)
+      • Auto Hatch, Auto Equip Best, Auto Treadmill, Auto Base/Treadmill upgrade
+      • Egg radar with biome, rarity and distance; egg ESP + guard ESP
+      • Player ESP, WalkSpeed, JumpPower, Infinite Jump, Noclip
+      • Anti-AFK, Fullbright, No Fog, Rejoin, Server Hop, Job ID
+      • Akyris Settings tab (themes, JSON configs, keybinds) + Changelog
+
+    The game renames its remotes between place versions, so every endpoint is
+    resolved at runtime across the known layouts and the Bridge panel in the
+    Dashboard shows exactly what resolved.
 ]]
 
 --[[
@@ -87,6 +95,10 @@ end
 local Akyris, AkyrisSource = loadAkyris()
 local AkyrisVersion = tostring(Akyris.Version or "1.0")
 
+--------------------------------------------------------------------------------
+-- SERVICES
+--------------------------------------------------------------------------------
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -94,61 +106,66 @@ local Lighting = game:GetService("Lighting")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
-
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
-assert(LocalPlayer, "[Akyris Steal an Egg] Run this from the client.")
+
+local GAME = {
+    PlaceId = 107778070777162,
+    UniverseId = 10563114921,
+    Name = "Steal An Egg",
+}
 
 --------------------------------------------------------------------------------
--- SESSION / STATE
+-- STATE
 --------------------------------------------------------------------------------
-
-local genv = (getgenv and getgenv()) or _G
-if type(genv.__AKYRIS_STEAL_AN_EGG) == "table" and type(genv.__AKYRIS_STEAL_AN_EGG.Stop) == "function" then
-    pcall(genv.__AKYRIS_STEAL_AN_EGG.Stop)
-end
-
-local Session = { Alive = true }
 
 local State = {
-    Running = false,
-    Status = "Idle",
-    Carried = false,
-    Grabs = 0,
-    Steals = 0,
+    Alive = true,
     StartedAt = os.clock(),
-    LastScan = 0,
+    Status = "Idle",
+    Tag = "IDLE",
+    Carrying = false,
+    CarriedUid = nil,
+    Stolen = 0,
+    Placed = 0,
+    Hatched = 0,
+    Failed = 0,
     Eggs = {},
-    EggLabels = {},
-    Cooldowns = {},
-    NextHatch = 0,
-    NextSell = 0,
-    NextClaim = 0,
+    LastScan = 0,
+    FarmState = "Idle",
 }
 
-local Defaults = {
-    Egg = "egg",
-    Deposit = "base,deposit,drop,place,store,nest",
-    Hatch = "hatch,open,crack",
-    Sell = "sell",
-    Claim = "claim,reward,collect,daily",
+local Esp = {
+    Eggs = {},
+    Guards = {},
+    Players = {},
+    EggAlpha = 0.35,
+    PlayerAlpha = 0.3,
 }
 
-local Flags = {}
-local UiRefs = {}
+local Farm = {
+    Enabled = false,
+}
+
+local Treadmill = {
+    Enabled = false,
+    Active = false,
+    LastEquip = 0,
+}
+
+local Bridge = {
+    Modules = {},
+    Endpoints = {},
+    Notes = {},
+}
+
+--------------------------------------------------------------------------------
+-- FLAGS
+--------------------------------------------------------------------------------
 
 local function getFlag(name, default)
-    local value = Akyris.Flags and Akyris.Flags[name]
-    if value == nil then
-        value = Flags[name]
-    end
-    if value == nil then
-        return default
-    end
-    return value
-end
-
-local function getNumber(name, default)
-    local value = tonumber(getFlag(name, default))
+    local value = Akyris and Akyris.Flags and Akyris.Flags[name]
     if value == nil then
         return default
     end
@@ -156,334 +173,698 @@ local function getNumber(name, default)
 end
 
 local function getBool(name, default)
+    return getFlag(name, default) == true
+end
+
+local function getNumber(name, default)
     local value = getFlag(name, default)
-    if value == nil then
-        return default
+    if type(value) == "number" then
+        return value
     end
-    return value == true
+    local asNumber = tonumber(value)
+    return asNumber or default
 end
 
 local function getColor(name, default)
-    local value = getFlag(name, nil)
+    local value = getFlag(name, default)
     if typeof(value) == "Color3" then
         return value
     end
-    if type(value) == "table" and typeof(value.color) == "Color3" then
-        return value.color
-    end
-    return default
-end
-
-local function getAlpha(name, default)
-    local value = getFlag(name, nil)
-    if type(value) == "table" and tonumber(value.alpha) then
-        return tonumber(value.alpha)
-    end
     return default
 end
 
 --------------------------------------------------------------------------------
--- GENERIC HELPERS
+-- HELPERS
 --------------------------------------------------------------------------------
-
-local function getCharacter()
-    return LocalPlayer.Character
-end
-
-local function getHumanoid()
-    local char = LocalPlayer.Character
-    return char and char:FindFirstChildOfClass("Humanoid")
-end
-
-local function getRoot()
-    local char = LocalPlayer.Character
-    if not char then
-        return nil
-    end
-    return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
-end
 
 local function notify(title, content, kind, duration)
-    if UiRefs.Window then
-        pcall(function()
-            UiRefs.Window:Notify({
-                Title = title,
-                Content = content,
-                Type = kind or "info",
-                Duration = duration or 3.5,
-            })
-        end)
+    if not Akyris or not Akyris.Notify then
+        return
     end
+    pcall(Akyris.Notify, Akyris, {
+        Title = title,
+        Content = content,
+        Type = kind or "info",
+        Duration = duration or 4,
+    })
 end
 
 local function setStatus(text, tag)
     State.Status = text
-    if UiRefs.StatusCard then
-        UiRefs.StatusCard:Set(text, tag or "LIVE")
-    end
+    State.Tag = tag or "IDLE"
 end
 
-local function parseList(text)
-    local list = {}
-    for token in string.gmatch(tostring(text or ""), "[^,]+") do
-        token = string.lower((string.gsub(token, "^%s*(.-)%s*$", "%1")))
-        if token ~= "" then
-            table.insert(list, token)
-        end
+local function formatMoney(value)
+    local number = tonumber(value) or 0
+    local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi" }
+    local index = 1
+    while math.abs(number) >= 1000 and index < #suffixes do
+        number = number / 1000
+        index = index + 1
     end
-    return list
+    if index == 1 then
+        return tostring(math.floor(number))
+    end
+    return string.format("%.2f%s", number, suffixes[index])
 end
 
-local function matchesAny(name, tokens)
-    if #tokens == 0 then
+local function formatDistance(studs)
+    if not studs or studs == math.huge then
+        return "--"
+    end
+    if studs >= 1000 then
+        return string.format("%.1fk", studs / 1000)
+    end
+    return string.format("%dm", math.floor(studs))
+end
+
+local function getCharacter()
+    return LocalPlayer and LocalPlayer.Character
+end
+
+local function getHumanoid()
+    local character = getCharacter()
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot()
+    local character = getCharacter()
+    if not character then
+        return nil
+    end
+    return character:FindFirstChild("HumanoidRootPart")
+end
+
+local function copyText(text)
+    if type(setclipboard) == "function" then
+        pcall(setclipboard, text)
         return true
     end
-    local lower = string.lower(tostring(name or ""))
-    for _, token in ipairs(tokens) do
-        if string.find(lower, token, 1, true) then
-            return true
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- GAME BRIDGE
+-- The game moved its client API between place versions. v445 flattened
+-- ReplicatedStorage (Library.Client -> Client, Library.Shared -> Shared,
+-- Directory -> Data) and replaced the flat Network module with Shared.Remotes,
+-- a namespace table. Older versions keep the modules and the Network folder,
+-- so everything below resolves both and falls back to prompts last.
+--------------------------------------------------------------------------------
+
+local function findChild(parent, name)
+    if not parent then
+        return nil
+    end
+    return parent:FindFirstChild(name)
+end
+
+local function awaitChild(parent, name, timeout)
+    local child = findChild(parent, name)
+    if child then
+        return child
+    end
+    local ok, found = pcall(function()
+        return parent:WaitForChild(name, timeout or 0.5)
+    end)
+    return ok and found or nil
+end
+
+local Roots = {}
+
+local function resolveRoots()
+    Roots.Client = awaitChild(ReplicatedStorage, "Client", 6)
+    if not Roots.Client then
+        local library = awaitChild(ReplicatedStorage, "Library", 4)
+        Roots.Client = library and awaitChild(library, "Client", 2)
+    end
+
+    Roots.Shared = awaitChild(ReplicatedStorage, "Shared", 2)
+    if not Roots.Shared then
+        local library = findChild(ReplicatedStorage, "Library")
+        Roots.Shared = library and findChild(library, "Shared")
+    end
+
+    Roots.Data = awaitChild(ReplicatedStorage, "Data", 2) or findChild(ReplicatedStorage, "Directory")
+end
+
+local function gameModule(rootName, ...)
+    local node = Roots[rootName]
+    for _, name in ipairs({ ... }) do
+        if not node then
+            return nil
+        end
+        node = findChild(node, name)
+    end
+    if not node then
+        return nil
+    end
+    local ok, module = pcall(require, node)
+    return ok and module or nil
+end
+
+resolveRoots()
+
+local Remotes = gameModule("Shared", "Remotes")
+local EggCmds = gameModule("Client", "EggState") or gameModule("Client", "EggCmds")
+local SaveMod = gameModule("Shared", "Save")
+local BasesDir = gameModule("Data", "Bases")
+local TreadmillsDir = gameModule("Data", "Treadmills")
+local AssetsModule = gameModule("Data", "Assets")
+local AssetsDir = type(AssetsModule) == "table" and (AssetsModule.Directory or AssetsModule) or nil
+
+Bridge.Modules.EggCmds = EggCmds ~= nil
+Bridge.Modules.Save = SaveMod ~= nil
+Bridge.Modules.Bases = BasesDir ~= nil
+Bridge.Modules.Treadmills = TreadmillsDir ~= nil
+Bridge.Modules.Assets = AssetsDir ~= nil
+Bridge.Modules.Remotes = Remotes ~= nil
+
+local function endpoint(path)
+    local namespace, key = string.match(path, "^(.-)%.(.+)$")
+    if not namespace then
+        return nil
+    end
+    local group = Remotes and Remotes[namespace]
+    if type(group) ~= "table" then
+        return nil
+    end
+    local instance = group[key]
+    if instance and (type(instance.InvokeServer) == "function" or type(instance.FireServer) == "function") then
+        return instance
+    end
+    return nil
+end
+
+local ENDPOINTS = {
+    Snapshot = { "EggWorld.AskFieldEggSnapshot", "EggWorld.RequestAreaEggSnapshot" },
+    Carry = { "EggWorld.AskFieldEggCarry", "EggWorld.RequestAreaEggCarry" },
+    Drop = { "EggWorld.AskFieldEggDrop", "EggWorld.RequestAreaEggDrop" },
+    Place = { "EggWorld.AskPlaceEgg", "EggWorld.RequestPlaceEgg" },
+    Hatch = { "EggWorld.AskHatch", "EggWorld.RequestHatchEgg" },
+    FinishHatch = { "EggWorld.AskFinishHatch", "EggWorld.RequestCompleteHatchEgg" },
+    EquipBest = { "Haul.WearBest", "Backpack.EquipBest" },
+    TreadmillOn = { "Treadmill.AskWearStill" },
+    TreadmillOff = { "Treadmill.AskDoff" },
+    BaseUpgrade = { "Homestead.AskBaseTierRaise" },
+    TreadmillUpgrade = { "Treadmill.AskTierRaise" },
+}
+
+local LEGACY_ENDPOINTS = {
+    Carry = { "Eggs: RequestAreaEggCarry" },
+    Place = { "Eggs: RequestPlaceEgg" },
+    Hatch = { "Eggs: RequestHatchEgg" },
+    FinishHatch = { "Eggs: RequestCompleteHatchEgg" },
+    EquipBest = { "Backpack: EquipBest" },
+}
+
+local function legacyEndpoint(name)
+    local network = findChild(ReplicatedStorage, "Network")
+    if not network then
+        return nil
+    end
+    for _, remoteName in ipairs(LEGACY_ENDPOINTS[name] or {}) do
+        local instance = findChild(network, remoteName)
+        if instance and type(instance.InvokeServer) == "function" then
+            return instance
+        end
+    end
+    return nil
+end
+
+local function resolveEndpoints()
+    for name, paths in pairs(ENDPOINTS) do
+        local resolved = nil
+        for _, path in ipairs(paths) do
+            resolved = endpoint(path)
+            if resolved then
+                Bridge.Endpoints[name] = path
+                break
+            end
+        end
+        if not resolved then
+            resolved = legacyEndpoint(name)
+            if resolved then
+                Bridge.Endpoints[name] = "Network." .. name
+            end
+        end
+    end
+end
+
+resolveEndpoints()
+
+local function invokeEndpoint(name, ...)
+    local instance = nil
+    local path = Bridge.Endpoints[name]
+    if path and not string.find(path, "^Network%.") then
+        instance = endpoint(path)
+    else
+        instance = legacyEndpoint(name)
+    end
+    if not instance then
+        return false
+    end
+    local ok, first, second = pcall(function(...)
+        return instance:InvokeServer(...)
+    end, ...)
+    if not ok then
+        return false
+    end
+    return first, second
+end
+
+local function fireEndpoint(name, ...)
+    local path = Bridge.Endpoints[name]
+    local instance = path and endpoint(path) or nil
+    if not instance then
+        return false
+    end
+    if type(instance.FireServer) ~= "function" then
+        return false
+    end
+    local ok = pcall(function(...)
+        instance:FireServer(...)
+    end, ...)
+    return ok
+end
+
+--------------------------------------------------------------------------------
+-- EGG API
+--------------------------------------------------------------------------------
+
+local function eggSnapshot()
+    local records = {}
+    local result = invokeEndpoint("Snapshot")
+    if type(result) ~= "table" then
+        return records
+    end
+    local list = result.Records or result
+    if type(list) ~= "table" then
+        return records
+    end
+    for key, record in pairs(list) do
+        if type(record) == "table" then
+            local uid = record.Uid or record.UID or record.Id or (type(key) == "string" and key) or nil
+            if uid then
+                records[#records + 1] = {
+                    uid = tostring(uid),
+                    raw = record,
+                    area = record.AreaId or record.Area or record.Biome,
+                    nest = record.NestId or record.Nest,
+                    category = record.AssetCategory or record.Category or record.AssetId,
+                }
+            end
+        end
+    end
+    return records
+end
+
+local function eggCarry(uid, slotKey)
+    local payload = { Uid = uid }
+    if slotKey then
+        payload.FirstAreaSlotKey = slotKey
+    end
+    local result = invokeEndpoint("Carry", payload)
+    if result == true then
+        return true
+    end
+    if EggCmds then
+        for _, fn in ipairs({ "RequestCarryAreaEgg", "RequestCarryEgg", "CarryAreaEgg" }) do
+            if type(EggCmds[fn]) == "function" then
+                local ok, carried = pcall(EggCmds[fn], uid)
+                if ok and carried == true then
+                    return true
+                end
+            end
         end
     end
     return false
 end
 
-local function formatDuration(seconds)
-    seconds = math.max(0, math.floor(seconds))
-    local hours = math.floor(seconds / 3600)
-    local minutes = math.floor((seconds % 3600) / 60)
-    local secs = seconds % 60
-    if hours > 0 then
-        return string.format("%dh %02dm", hours, minutes)
+local function eggDrop()
+    if invokeEndpoint("Drop", { Reason = "PlayerRequest" }) == true then
+        return true
     end
-    return string.format("%02d:%02d", minutes, secs)
+    if EggCmds and type(EggCmds.RequestDropEgg) == "function" then
+        local ok, dropped = pcall(EggCmds.RequestDropEgg)
+        return ok and dropped == true
+    end
+    return false
 end
 
-local function objectPosition(object)
-    if not object then
-        return nil
+local function eggPlace(uid, cframe, offset)
+    local placed, reason = invokeEndpoint("Place", { Uid = uid, LocalCFrame = cframe })
+    if placed == true then
+        return true, nil
     end
-    if object:IsA("BasePart") then
-        return object.Position
-    end
-    if object:IsA("Model") then
-        local ok, box = pcall(function()
-            return object:GetBoundingBox()
-        end)
-        if ok and box then
-            return box.Position
+    if EggCmds then
+        if type(EggCmds.PlantEgg) == "function" then
+            local ok, okPlaced, err = pcall(EggCmds.PlantEgg, uid, cframe)
+            if ok and okPlaced == true then
+                return true, nil
+            end
+            reason = ok and err or reason
         end
-        local okPivot, pivot = pcall(function()
-            return object:GetPivot()
-        end)
-        if okPivot and pivot then
-            return pivot.Position
+        if type(EggCmds.RequestPlaceEgg) == "function" then
+            local ok, okPlaced = pcall(EggCmds.RequestPlaceEgg, uid, offset or CFrame.new(0, -0.5, 0))
+            if ok and okPlaced == true then
+                return true, nil
+            end
         end
     end
-    return nil
+    return false, reason
 end
 
-local function anchorPart(object)
-    if not object then
-        return nil
+local function eggHatch(uid)
+    if invokeEndpoint("Hatch", uid) == true then
+        return true
     end
-    if object:IsA("BasePart") then
-        return object
-    end
-    if object:IsA("Model") then
-        local primary = object.PrimaryPart
-        if primary then
-            return primary
-        end
-        return object:FindFirstChildWhichIsA("BasePart", true)
-    end
-    return nil
-end
-
---------------------------------------------------------------------------------
--- WORLD SCANNING
---------------------------------------------------------------------------------
-
-local function eggTokens()
-    return parseList(getFlag("EggFilter", Defaults.Egg))
-end
-
-local snapshotCache, snapshotTime = nil, 0
-
--- One workspace walk is shared by the egg scan and the prompt scan.
-local function workspaceSnapshot()
-    if snapshotCache and os.clock() - snapshotTime < 2 then
-        return snapshotCache
-    end
-    snapshotCache = workspace:GetDescendants()
-    snapshotTime = os.clock()
-    return snapshotCache
-end
-
-local function scanEggs()
-    local tokens = eggTokens()
-    local exclude = { "eggplant" }
-    local character = getCharacter()
-    local matched = {}
-    local results = {}
-
-    for _, object in ipairs(workspaceSnapshot()) do
-        if object:IsA("Model") or object:IsA("BasePart") then
-            if matchesAny(object.Name, tokens) and not matchesAny(object.Name, exclude) then
-                local insideCharacter = false
-                local ancestor = object.Parent
-                while ancestor and ancestor ~= workspace do
-                    if ancestor == character then
-                        insideCharacter = true
-                        break
-                    end
-                    ancestor = ancestor.Parent
+    if EggCmds then
+        for _, fn in ipairs({ "RequestHatchEgg", "RequestHatch" }) do
+            if type(EggCmds[fn]) == "function" then
+                local ok, hatched = pcall(EggCmds[fn], uid)
+                if ok and hatched == true then
+                    return true
                 end
+            end
+        end
+    end
+    return false
+end
 
-                if not insideCharacter then
-                    local duplicate = false
-                    local parent = object.Parent
-                    while parent and parent ~= workspace do
-                        if matched[parent] then
-                            duplicate = true
-                            break
-                        end
-                        parent = parent.Parent
-                    end
+local function eggFinishHatch(uid)
+    if invokeEndpoint("FinishHatch", uid) == true then
+        return true
+    end
+    if EggCmds then
+        for _, fn in ipairs({ "RequestCompleteHatchEgg", "RequestFinishHatch" }) do
+            if type(EggCmds[fn]) == "function" then
+                local ok, done = pcall(EggCmds[fn], uid)
+                if ok and done == true then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
 
-                    if not duplicate then
-                        local position = objectPosition(object)
-                        if position then
-                            matched[object] = true
-                            table.insert(results, {
-                                Object = object,
-                                Position = position,
-                                Name = object.Name,
-                            })
-                        end
-                    end
+local function eggReady(uid)
+    if EggCmds then
+        for _, fn in ipairs({ "IsReadyToHatch", "IsLocalEggReady", "IsEggReady" }) do
+            if type(EggCmds[fn]) == "function" then
+                local ok, ready = pcall(EggCmds[fn], uid)
+                if ok then
+                    return ready == true
+                end
+            end
+        end
+    end
+    return true
+end
+
+local function ownedEggs()
+    local map = {}
+    if not EggCmds then
+        return map
+    end
+
+    local function absorb(records)
+        if type(records) ~= "table" then
+            return
+        end
+        for key, record in pairs(records) do
+            if type(record) == "table" and record.Uid then
+                map[tostring(record.Uid)] = record
+            elseif type(key) == "string" then
+                map[key] = record
+            end
+        end
+    end
+
+    if type(EggCmds.ReadOwnedEggs) == "function" then
+        local ok, owners = pcall(EggCmds.ReadOwnedEggs)
+        if ok and type(owners) == "table" then
+            for _, entry in ipairs(owners) do
+                if type(entry) == "table" and entry.OwnerUserId == LocalPlayer.UserId then
+                    absorb(entry.Records)
                 end
             end
         end
     end
 
-    return results
-end
-
-local function refreshEggCache(force)
-    if not force and os.clock() - State.LastScan < 2.5 then
-        return State.Eggs
-    end
-    State.LastScan = os.clock()
-    if force then
-        snapshotTime = 0
-    end
-    local ok, eggs = pcall(scanEggs)
-    if ok and type(eggs) == "table" then
-        State.Eggs = eggs
-    end
-    return State.Eggs
-end
-
-local promptCache, promptCacheTime = nil, 0
-
-local function allPrompts()
-    if promptCache and os.clock() - promptCacheTime < 2 and snapshotTime <= promptCacheTime then
-        return promptCache
-    end
-    local list = {}
-    for _, object in ipairs(workspaceSnapshot()) do
-        if object:IsA("ProximityPrompt") and object.Enabled then
-            table.insert(list, object)
+    if next(map) == nil and type(EggCmds.GetOwnerRuntimeRecords) == "function" then
+        local ok, records = pcall(EggCmds.GetOwnerRuntimeRecords, LocalPlayer.UserId)
+        if ok then
+            absorb(records)
         end
     end
-    promptCache = list
-    promptCacheTime = os.clock()
-    return list
+
+    return map
 end
 
-local function findPrompt(tokens, maxDistance)
+local function equipBest()
+    if invokeEndpoint("EquipBest") then
+        return true
+    end
+    if EggCmds then
+        for _, fn in ipairs({ "RequestEquipBest", "EquipBest" }) do
+            if type(EggCmds[fn]) == "function" then
+                local ok = pcall(EggCmds[fn])
+                if ok then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- WORLD
+--------------------------------------------------------------------------------
+
+local function eggContainer()
+    return findChild(Workspace, "AreaEggSlotsClient")
+        or findChild(Workspace, "AreaEggSlots")
+        or findChild(Workspace, "EggSlots")
+end
+
+local function eggPosition(model)
+    if not model then
+        return nil
+    end
+    if model:IsA("BasePart") then
+        return model.Position
+    end
+    local plane = findChild(model, "Plane")
+    if plane and plane:IsA("BasePart") then
+        return plane.Position
+    end
+    if model.PrimaryPart then
+        return model.PrimaryPart.Position
+    end
+    local part = model:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function eggModels()
+    local models = {}
+    local container = eggContainer()
+    if not container then
+        return models
+    end
+    for _, child in ipairs(container:GetChildren()) do
+        if child:IsA("Model") or child:IsA("BasePart") then
+            models[child.Name] = child
+        end
+    end
+    return models
+end
+
+local function guardAreas()
+    local areas = {}
+    local objects = findChild(Workspace, "__OBJECTS")
+    local areaFolder = objects and findChild(objects, "Areas")
+    local guardFolder = areaFolder and findChild(areaFolder, "GuardAreas")
+    if not guardFolder then
+        return areas
+    end
+    for _, area in ipairs(guardFolder:GetChildren()) do
+        areas[area.Name] = area
+    end
+    return areas
+end
+
+local function areaCenter(area)
+    if not area then
+        return nil
+    end
+    local bounds = findChild(area, "Bounds")
+    if bounds and bounds:IsA("BasePart") then
+        return bounds.Position
+    end
+    local ok, pivot = pcall(function()
+        return area:GetPivot().Position
+    end)
+    return ok and pivot or nil
+end
+
+local function areaGuard(area)
+    if not area then
+        return nil
+    end
+    return findChild(area, "Guard")
+end
+
+local function speedValue()
+    local leaderstats = findChild(LocalPlayer, "leaderstats")
+    local speed = leaderstats and findChild(leaderstats, "Speed")
+    if speed and (speed:IsA("NumberValue") or speed:IsA("IntValue")) then
+        return speed.Value
+    end
+    return 0
+end
+
+local BIOME_GATES = {
+    ["Forest"] = 0,
+    ["Lake"] = 900,
+    ["Desert"] = 10000,
+    ["Jungle"] = 40000,
+    ["Snow"] = 170000,
+    ["Volcano"] = 700000,
+    ["Abyss Ocean"] = 2500000,
+    ["Prehistoric"] = 17000000,
+    ["Cosmic"] = 700000000,
+    ["Cherry Blossom"] = 2500000000,
+    ["Titan Temple"] = 7000000000,
+    ["Enchanted Forest"] = 50000000000,
+}
+
+local function biomeGates()
+    local gates = {}
+    for name, area in pairs(guardAreas()) do
+        local gate = BIOME_GATES[name]
+        if gate == nil then
+            for _, attribute in ipairs({ "SpeedRequired", "SpeedReq", "RequiredSpeed", "Speed" }) do
+                local value = area:GetAttribute(attribute)
+                if type(value) == "number" then
+                    gate = value
+                    break
+                end
+            end
+        end
+        gates[name] = gate or 0
+    end
+    if next(gates) == nil then
+        for name, gate in pairs(BIOME_GATES) do
+            gates[name] = gate
+        end
+    end
+    return gates
+end
+
+local function myPlot()
+    local plots = findChild(Workspace, "Plots")
+    if not plots then
+        return nil
+    end
+    local userId = tostring(LocalPlayer.UserId)
+    for _, plot in ipairs(plots:GetChildren()) do
+        local sign = findChild(plot, "PlotSign")
+        local frame = sign and findChild(sign, "PlayerPlotSign")
+        frame = frame and findChild(frame, "Frame")
+        local icon = frame and findChild(frame, "PlayerIcon")
+        if icon and icon:IsA("ImageLabel") and string.find(icon.Image or "", userId, 1, true) then
+            return plot
+        end
+        local owner = plot:GetAttribute("Owner") or plot:GetAttribute("OwnerUserId")
+        if tostring(owner) == userId then
+            return plot
+        end
+    end
+    return nil
+end
+
+local function plotCenter(plot)
+    plot = plot or myPlot()
+    if not plot then
+        return nil
+    end
+    local center = findChild(plot, "CenterPoint")
+    if center and center:IsA("BasePart") then
+        return center.Position
+    end
+    local ok, pivot = pcall(function()
+        return plot:GetPivot().Position
+    end)
+    return ok and pivot or nil
+end
+
+local function treadmillBottom(plot)
+    plot = plot or myPlot()
+    if not plot then
+        return nil
+    end
+    local bottom = findChild(plot, "TreadmillBottom") or findChild(plot, "Treadmill")
+    if bottom and bottom:IsA("BasePart") then
+        return bottom
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------------
+-- PROMPTS (last-resort interaction path, same one the real client uses)
+--------------------------------------------------------------------------------
+
+local function fireProximityPrompt(prompt)
+    if not prompt then
+        return false
+    end
+    pcall(function()
+        prompt.HoldDuration = 0
+    end)
+    if type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt, 1)
+        if not ok then
+            ok = pcall(fireproximityprompt, prompt)
+        end
+        return ok
+    end
+    return false
+end
+
+local function nearestPrompt(action, maxDistance)
     local root = getRoot()
     if not root then
         return nil
     end
-    local best, bestDistance
-    for _, prompt in ipairs(allPrompts()) do
-        local target = prompt.Parent
-        if target and (matchesAny(prompt.Name, tokens) or matchesAny(target.Name, tokens)) then
-            local position = objectPosition(target)
-            if position then
-                local distance = (position - root.Position).Magnitude
-                if (not maxDistance or distance <= maxDistance) and (not bestDistance or distance < bestDistance) then
-                    best = { Prompt = prompt, Object = target, Position = position }
-                    bestDistance = distance
+    local best, bestDistance = nil, nil
+    for _, object in ipairs(Workspace:GetChildren()) do
+        if object:IsA("BasePart") and (object.Name == "SmartPromptPart" or object.Name == "ProximityPrompt") then
+            local distance = (object.Position - root.Position).Magnitude
+            if distance <= (maxDistance or 40) and (not bestDistance or distance < bestDistance) then
+                for _, child in ipairs(object:GetChildren()) do
+                    if child:IsA("ProximityPrompt") and child.Enabled then
+                        local actionText = string.lower(child.ActionText or "")
+                        if action == nil or string.find(actionText, action, 1, true) then
+                            best, bestDistance = child, distance
+                        end
+                    end
                 end
             end
         end
     end
-    return best, bestDistance
+    return best
 end
 
-local function findPromptIn(object)
-    if not object then
-        return nil
-    end
-    if object:IsA("ProximityPrompt") and object.Enabled then
-        return object
-    end
-    for _, child in ipairs(object:GetDescendants()) do
-        if child:IsA("ProximityPrompt") and child.Enabled then
-            return child
-        end
-    end
-    return nil
+Bridge.Prompt = function(action)
+    return fireProximityPrompt(nearestPrompt(action, 60))
 end
 
-local function findDetectorIn(object)
-    if not object then
-        return nil
-    end
-    if object:IsA("ClickDetector") then
-        return object
-    end
-    for _, child in ipairs(object:GetDescendants()) do
-        if child:IsA("ClickDetector") then
-            return child
-        end
-    end
-    return nil
-end
-
-local function firePrompt(prompt)
-    if not prompt or not prompt.Parent then
-        return false
-    end
-    if type(fireproximityprompt) == "function" then
-        local ok = pcall(fireproximityprompt, prompt)
-        if ok then
-            task.wait(0.15)
-            return true
-        end
-    end
-    local held = pcall(function()
-        prompt:InputHoldBegin()
-        task.wait(math.max(0.05, tonumber(prompt.HoldDuration) or 0.2) + 0.05)
-        prompt:InputHoldEnd()
-    end)
-    task.wait(0.15)
-    return held
-end
-
-local function fireDetector(detector)
-    if not detector or not detector.Parent then
-        return false
-    end
-    if type(fireclickdetector) == "function" then
-        local ok = pcall(fireclickdetector, detector)
-        if ok then
-            return true
-        end
-    end
-    return false
+local function formatDuration(seconds)
+    local total = math.max(0, math.floor(seconds or 0))
+    return string.format("%02d:%02d", math.floor(total / 60), total % 60)
 end
 
 --------------------------------------------------------------------------------
@@ -495,35 +876,28 @@ local function teleportTo(position)
     if not root or not position then
         return false
     end
-    local ok = pcall(function()
+    pcall(function()
         root.CFrame = CFrame.new(position + Vector3.new(0, 4, 0))
     end)
-    task.wait(0.25)
-    return ok
+    task.wait(0.15)
+    return true
 end
 
 local function walkTo(position, timeout)
-    local humanoid = getHumanoid()
-    local root = getRoot()
-    if not humanoid or not root then
+    local humanoid, root = getHumanoid(), getRoot()
+    if not humanoid or not root or not position then
         return false
     end
+    local deadline = os.clock() + (timeout or 12)
     humanoid:MoveTo(position)
-    local started = os.clock()
-    while os.clock() - started < (timeout or 12) do
-        if not Session.Alive or not State.Running then
-            return false
-        end
-        local currentRoot = getRoot()
-        if not currentRoot then
-            return false
-        end
-        if (currentRoot.Position - position).Magnitude <= 5 then
-            humanoid:MoveTo(currentRoot.Position)
+    while os.clock() < deadline and State.Alive do
+        local current = getRoot()
+        if current and (current.Position - position).Magnitude <= 9 then
+            humanoid:MoveTo(position)
             return true
         end
-        task.wait(0.08)
         humanoid:MoveTo(position)
+        task.wait(0.15)
     end
     return false
 end
@@ -532,494 +906,10 @@ local function travelTo(position, timeout)
     if not position then
         return false
     end
-    if string.lower(tostring(getFlag("StealMethod", "Walk"))) == "teleport" then
-        return teleportTo(position)
+    if getFlag("TravelMode", "Teleport") == "Walk" then
+        return walkTo(position, timeout)
     end
-    return walkTo(position, timeout)
-end
-
---------------------------------------------------------------------------------
--- CARRY / STEAL ENGINE
---------------------------------------------------------------------------------
-
-local function isCarryingEgg()
-    local character = getCharacter()
-    if not character then
-        return false
-    end
-    local tokens = eggTokens()
-    for _, object in ipairs(character:GetDescendants()) do
-        if object:IsA("Model") or object:IsA("BasePart") or object:IsA("Tool") then
-            if matchesAny(object.Name, tokens) then
-                return true
-            end
-        end
-    end
-    return false
-end
-
-local function eggDistance(egg)
-    local root = getRoot()
-    if not root or not egg then
-        return 0
-    end
-    return (egg.Position - root.Position).Magnitude
-end
-
-local function nearestEgg(maxRange)
-    refreshEggCache(false)
-    local now = os.clock()
-    local best, bestDistance
-    for _, egg in ipairs(State.Eggs) do
-        local cooldown = State.Cooldowns[egg.Object]
-        if not cooldown or cooldown <= now then
-            local distance = eggDistance(egg)
-            if distance <= maxRange and (not bestDistance or distance < bestDistance) then
-                best = egg
-                bestDistance = distance
-            end
-        end
-    end
-    return best, bestDistance
-end
-
-local function runSideTask()
-    local now = os.clock()
-
-    if getBool("AutoHatch", false) and now >= State.NextHatch then
-        State.NextHatch = now + getNumber("HatchDelay", 2)
-        local target = findPrompt(parseList(getFlag("HatchFilter", Defaults.Hatch)), 60)
-        if target then
-            setStatus("Hatching eggs", "HATCH")
-            travelTo(target.Position, 8)
-            firePrompt(target.Prompt)
-            task.wait(0.3)
-            return true
-        end
-    end
-
-    if getBool("AutoSell", false) and now >= State.NextSell then
-        State.NextSell = now + getNumber("SellDelay", 5)
-        local target = findPrompt(parseList(getFlag("SellFilter", Defaults.Sell)), 60)
-        if target then
-            setStatus("Selling eggs", "SELL")
-            travelTo(target.Position, 8)
-            firePrompt(target.Prompt)
-            task.wait(0.3)
-            return true
-        end
-    end
-
-    if getBool("AutoClaim", false) and now >= State.NextClaim then
-        State.NextClaim = now + getNumber("ClaimDelay", 10)
-        local target = findPrompt(parseList(getFlag("ClaimFilter", Defaults.Claim)), 60)
-        if target then
-            setStatus("Claiming rewards", "CLAIM")
-            travelTo(target.Position, 8)
-            firePrompt(target.Prompt)
-            task.wait(0.3)
-            return true
-        end
-    end
-
-    return false
-end
-
-local function depositCarriedEgg()
-    local range = getNumber("StealRange", 150)
-    local target = findPrompt(parseList(getFlag("DepositFilter", Defaults.Deposit)), range * 4)
-    if not target then
-        setStatus("No deposit point found", "WAIT")
-        return false
-    end
-
-    setStatus("Depositing egg", "MOVE")
-    travelTo(target.Position, 15)
-    firePrompt(target.Prompt)
-    task.wait(0.4)
-
-    if not isCarryingEgg() then
-        State.Steals += 1
-        setStatus("Egg deposited", "OK")
-        return true
-    end
-
-    setStatus("Deposit failed", "RETRY")
-    return false
-end
-
-local function stealStep()
-    if not State.Running then
-        return
-    end
-
-    if runSideTask() then
-        return
-    end
-
-    local range = getNumber("StealRange", 150)
-
-    if isCarryingEgg() then
-        State.Carried = true
-        if not getBool("AutoDeposit", true) then
-            setStatus("Carrying egg (deposit off)", "HOLD")
-            task.wait(0.6)
-            return
-        end
-        depositCarriedEgg()
-        task.wait(getNumber("StealDelay", 0.5))
-        return
-    end
-
-    State.Carried = false
-    setStatus("Scanning for eggs", "SCAN")
-
-    local egg, distance = nearestEgg(range)
-    if not egg then
-        refreshEggCache(true)
-        egg, distance = nearestEgg(range)
-    end
-    if not egg then
-        setStatus("No egg within range", "WAIT")
-        task.wait(1)
-        return
-    end
-
-    setStatus(string.format("Stealing %s (%.0fm)", egg.Name, distance), "MOVE")
-    if not travelTo(egg.Position, 15) then
-        State.Cooldowns[egg.Object] = os.clock() + 3
-        setStatus("Egg unreachable — skipping", "RETRY")
-        task.wait(0.3)
-        return
-    end
-
-    local prompt = findPromptIn(egg.Object)
-    if prompt then
-        firePrompt(prompt)
-    else
-        local detector = findDetectorIn(egg.Object)
-        if detector then
-            fireDetector(detector)
-        else
-            local nearby = findPrompt({}, 25)
-            if nearby then
-                firePrompt(nearby.Prompt)
-            end
-        end
-    end
-
-    task.wait(0.35)
-
-    if isCarryingEgg() then
-        State.Grabs += 1
-        setStatus("Egg grabbed", "OK")
-    else
-        State.Cooldowns[egg.Object] = os.clock() + 2
-        setStatus("Grab failed", "RETRY")
-    end
-
-    task.wait(getNumber("StealDelay", 0.5))
-end
-
---------------------------------------------------------------------------------
--- ESP
---------------------------------------------------------------------------------
-
-local Esp = {
-    Gui = nil,
-    Highlights = nil,
-    EggObjects = {},
-    PlayerObjects = {},
-}
-
-local function ensureEspContainers()
-    if not Esp.Gui or not Esp.Gui.Parent then
-        local gui = Instance.new("ScreenGui")
-        gui.Name = "AkyrisStealEggESP"
-        gui.ResetOnSpawn = false
-        gui.IgnoreGuiInset = true
-        gui.DisplayOrder = 50
-        local parent = (gethui and gethui()) or LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if not parent then
-            return false
-        end
-        gui.Parent = parent
-        Esp.Gui = gui
-    end
-    if not Esp.Highlights or not Esp.Highlights.Parent then
-        local folder = Instance.new("Folder")
-        folder.Name = "AkyrisStealEggHighlights"
-        folder.Parent = workspace
-        Esp.Highlights = folder
-    end
-    return true
-end
-
-local function createBillboard(adornee, color, textSize)
-    local billboard = Instance.new("BillboardGui")
-    billboard.Name = "AkyrisESP"
-    billboard.Adornee = adornee
-    billboard.Size = UDim2.fromOffset(200, 30)
-    billboard.StudsOffsetWorldSpace = Vector3.new(0, 2.5, 0)
-    billboard.AlwaysOnTop = true
-    billboard.MaxDistance = 1000
-    billboard.Parent = Esp.Gui
-
-    local label = Instance.new("TextLabel")
-    label.BackgroundTransparency = 1
-    label.Size = UDim2.fromScale(1, 1)
-    label.Font = Enum.Font.GothamBold
-    label.TextSize = textSize or 13
-    label.TextColor3 = color
-    label.TextStrokeTransparency = 0.3
-    label.Text = ""
-    label.Parent = billboard
-
-    return billboard, label
-end
-
-local function createHighlight(adornee, color, alpha)
-    local highlight = Instance.new("Highlight")
-    highlight.Name = "AkyrisESP"
-    highlight.Adornee = adornee
-    highlight.FillColor = color
-    highlight.FillTransparency = 1 - alpha
-    highlight.OutlineColor = color
-    highlight.OutlineTransparency = 0
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.Parent = Esp.Highlights
-    return highlight
-end
-
-local function destroyEntry(entry)
-    if not entry then
-        return
-    end
-    for _, instance in ipairs(entry) do
-        pcall(function()
-            instance:Destroy()
-        end)
-    end
-end
-
-local function clearRegistry(registry)
-    for key, entry in pairs(registry) do
-        destroyEntry(entry)
-        registry[key] = nil
-    end
-end
-
-local function espStyle()
-    return tostring(getFlag("EspStyle", "Both"))
-end
-
-local function readColor(picker, flagName, defaultColor)
-    if picker then
-        local ok, color = pcall(function()
-            return (picker:Get())
-        end)
-        if ok and typeof(color) == "Color3" then
-            return color
-        end
-    end
-    return getColor(flagName, defaultColor)
-end
-
-local function readAlpha(picker, flagName, defaultAlpha)
-    if picker and picker.GetAlpha then
-        local ok, alpha = pcall(function()
-            return picker:GetAlpha()
-        end)
-        if ok and tonumber(alpha) then
-            return tonumber(alpha)
-        end
-    end
-    return getAlpha(flagName, defaultAlpha)
-end
-
-local function refreshEggEsp()
-    if not getBool("EggESP", false) then
-        clearRegistry(Esp.EggObjects)
-        return
-    end
-    if not ensureEspContainers() then
-        return
-    end
-
-    local style = espStyle()
-    local color = readColor(UiRefs.EggColorPicker, "EggESPColor", Color3.fromRGB(255, 196, 61))
-    local alpha = readAlpha(UiRefs.EggColorPicker, "EggESPColor", 0.25)
-    local maxDistance = getNumber("EspMaxDistance", 500)
-    local seen = {}
-
-    for _, egg in ipairs(State.Eggs) do
-        local part = anchorPart(egg.Object)
-        local distance = eggDistance(egg)
-        if part and distance <= maxDistance then
-            seen[part] = true
-            local entry = Esp.EggObjects[part]
-            if entry and entry.Style ~= style then
-                destroyEntry(entry)
-                entry = nil
-                Esp.EggObjects[part] = nil
-            end
-            if not entry then
-                entry = { Style = style }
-                if style == "Billboard" or style == "Both" then
-                    local billboard, label = createBillboard(part, color, 13)
-                    entry.Label = label
-                    table.insert(entry, billboard)
-                end
-                if style == "Highlight" or style == "Both" then
-                    local highlight = createHighlight(egg.Object, color, alpha)
-                    entry.Highlight = highlight
-                    table.insert(entry, highlight)
-                end
-                Esp.EggObjects[part] = entry
-            end
-
-            if entry.Label then
-                entry.Label.Text = string.format("%s  [%dm]", egg.Name, math.floor(distance))
-                entry.Label.TextColor3 = color
-            end
-            if entry.Highlight then
-                entry.Highlight.FillColor = color
-                entry.Highlight.OutlineColor = color
-                entry.Highlight.FillTransparency = 1 - alpha
-            end
-        end
-    end
-
-    for part, entry in pairs(Esp.EggObjects) do
-        if not seen[part] then
-            destroyEntry(entry)
-            Esp.EggObjects[part] = nil
-        end
-    end
-end
-
-local function refreshPlayerEsp()
-    if not getBool("PlayerESP", false) then
-        clearRegistry(Esp.PlayerObjects)
-        return
-    end
-    if not ensureEspContainers() then
-        return
-    end
-
-    local color = readColor(UiRefs.PlayerColorPicker, "PlayerESPColor", Color3.fromRGB(56, 189, 248))
-    local root = getRoot()
-    local seen = {}
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then
-            local character = player.Character
-            local head = character and (character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart"))
-            if character and head then
-                seen[character] = true
-                local entry = Esp.PlayerObjects[character]
-                if not entry then
-                    entry = {}
-                    local billboard, label = createBillboard(head, color, 13)
-                    label.Text = player.Name
-                    entry.Label = label
-                    table.insert(entry, billboard)
-
-                    local highlight = createHighlight(character, color, 0.2)
-                    entry.Highlight = highlight
-                    table.insert(entry, highlight)
-
-                    Esp.PlayerObjects[character] = entry
-                end
-
-                local distance = root and math.floor((head.Position - root.Position).Magnitude) or 0
-                if entry.Label then
-                    entry.Label.Text = string.format("%s  [%dm]", player.Name, distance)
-                    entry.Label.TextColor3 = color
-                end
-                if entry.Highlight then
-                    entry.Highlight.FillColor = color
-                    entry.Highlight.OutlineColor = color
-                end
-            end
-        end
-    end
-
-    for character, entry in pairs(Esp.PlayerObjects) do
-        if not seen[character] or not character.Parent then
-            destroyEntry(entry)
-            Esp.PlayerObjects[character] = nil
-        end
-    end
-end
-
---------------------------------------------------------------------------------
--- PLAYER / WORLD FEATURES
---------------------------------------------------------------------------------
-
-local LightingBackup = nil
-
-local function setFullbright(enabled)
-    if enabled and not LightingBackup then
-        LightingBackup = {
-            Brightness = Lighting.Brightness,
-            Ambient = Lighting.Ambient,
-            OutdoorAmbient = Lighting.OutdoorAmbient,
-            ClockTime = Lighting.ClockTime,
-            GlobalShadows = Lighting.GlobalShadows,
-            FogEnd = Lighting.FogEnd,
-        }
-        Lighting.Brightness = 3
-        Lighting.Ambient = Color3.fromRGB(190, 190, 190)
-        Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
-        Lighting.ClockTime = 14
-        Lighting.GlobalShadows = false
-    elseif not enabled and LightingBackup then
-        for property, value in pairs(LightingBackup) do
-            pcall(function()
-                Lighting[property] = value
-            end)
-        end
-        LightingBackup = nil
-    end
-end
-
-local function setNoFog(enabled)
-    if enabled then
-        pcall(function()
-            Lighting.FogEnd = 100000
-            Lighting.FogStart = 0
-        end)
-    else
-        pcall(function()
-            Lighting.FogEnd = 1000
-            Lighting.FogStart = 0
-        end)
-    end
-end
-
-local function applyMovement()
-    local humanoid = getHumanoid()
-    if not humanoid then
-        return
-    end
-
-    if getBool("SpeedEnabled", false) then
-        local speed = getNumber("WalkSpeed", 32)
-        if humanoid.WalkSpeed ~= speed then
-            humanoid.WalkSpeed = speed
-        end
-    end
-
-    if getBool("JumpEnabled", false) then
-        local power = getNumber("JumpPower", 60)
-        pcall(function()
-            humanoid.UseJumpPower = true
-        end)
-        if humanoid.JumpPower ~= power then
-            humanoid.JumpPower = power
-        end
-    end
+    return teleportTo(position)
 end
 
 local function applyNoclip()
@@ -1031,172 +921,767 @@ local function applyNoclip()
         return
     end
     for _, part in ipairs(character:GetDescendants()) do
-        if part:IsA("BasePart") and part.CanCollide then
+        if part:IsA("BasePart") then
             part.CanCollide = false
         end
     end
 end
 
-local function fetchServerList()
-    local url = string.format(
-        "https://games.roblox.com/v1/games/%d/servers/Public?limit=100&sortOrder=Asc",
-        game.PlaceId
-    )
-    local body = httpGet(url)
-    if not body then
-        return {}
-    end
-    local ok, decoded = pcall(function()
-        return HttpService:JSONDecode(body)
+local lightingState = nil
+local fogState = nil
+
+local function setFullbright(enabled)
+    pcall(function()
+        if enabled then
+            if not lightingState then
+                lightingState = {
+                    Brightness = Lighting.Brightness,
+                    ClockTime = Lighting.ClockTime,
+                    GlobalShadows = Lighting.GlobalShadows,
+                    OutdoorAmbient = Lighting.OutdoorAmbient,
+                }
+            end
+            Lighting.Brightness = 3
+            Lighting.ClockTime = 14
+            Lighting.GlobalShadows = false
+            Lighting.OutdoorAmbient = Color3.fromRGB(160, 160, 160)
+        elseif lightingState then
+            Lighting.Brightness = lightingState.Brightness
+            Lighting.ClockTime = lightingState.ClockTime
+            Lighting.GlobalShadows = lightingState.GlobalShadows
+            Lighting.OutdoorAmbient = lightingState.OutdoorAmbient
+            lightingState = nil
+        end
     end)
-    if not ok or type(decoded) ~= "table" then
-        return {}
-    end
-    return decoded.data or {}
 end
 
-local function joinServer(jobId)
-    local ok, err = pcall(function()
-        TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LocalPlayer)
+local function setNoFog(enabled)
+    pcall(function()
+        if enabled then
+            if not fogState then
+                fogState = { Start = Lighting.FogStart, End = Lighting.FogEnd }
+            end
+            Lighting.FogStart = 100000
+            Lighting.FogEnd = 100000
+        elseif fogState then
+            Lighting.FogStart = fogState.Start
+            Lighting.FogEnd = fogState.End
+            fogState = nil
+        end
     end)
-    if not ok then
-        notify("Server Hop", "Teleport failed: " .. tostring(err), "error", 4)
+end
+
+--------------------------------------------------------------------------------
+-- ESP
+--------------------------------------------------------------------------------
+
+local espGui = nil
+
+local function ensureEspGui()
+    if espGui and espGui.Parent then
+        return espGui
+    end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AkyrisStealAnEggESP"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local ok = pcall(function()
+        gui.Parent = game:GetService("CoreGui")
+    end)
+    if not ok or not gui.Parent then
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+    espGui = gui
+    return gui
+end
+
+local function clearRegistry(registry)
+    for key, entry in pairs(registry) do
+        if entry.billboard then
+            pcall(function()
+                entry.billboard:Destroy()
+            end)
+        end
+        if entry.highlight then
+            pcall(function()
+                entry.highlight:Destroy()
+            end)
+        end
+        registry[key] = nil
     end
 end
 
-local function serverHop()
-    setStatus("Finding a server", "HOP")
-    local servers = fetchServerList()
-    for _, server in ipairs(servers) do
-        if server.id and server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
-            joinServer(server.id)
+local function createBillboard(adornee, color, size)
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "AkyrisEggESP"
+    billboard.Adornee = adornee
+    billboard.Size = UDim2.new(0, 220, 0, 42)
+    billboard.StudsOffset = Vector3.new(0, 4, 0)
+    billboard.AlwaysOnTop = true
+    billboard.MaxDistance = getNumber("EspMaxDistance", 4000)
+    billboard.Parent = ensureEspGui()
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = size or 14
+    label.TextColor3 = color
+    label.TextStrokeTransparency = 0.4
+    label.Text = ""
+    label.Parent = billboard
+
+    return billboard, label
+end
+
+local function createHighlight(adornee, color, alpha)
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "AkyrisEggHighlight"
+    highlight.Adornee = adornee
+    highlight.FillColor = color
+    highlight.FillTransparency = 1 - (alpha or 0.35)
+    highlight.OutlineColor = color
+    highlight.OutlineTransparency = 0.15
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = ensureEspGui()
+    return highlight
+end
+
+local function espStyle()
+    return getFlag("EspStyle", "Both")
+end
+
+--------------------------------------------------------------------------------
+-- EGG SCAN
+--------------------------------------------------------------------------------
+
+local function eggRarity(egg)
+    local category = egg.category or (egg.raw and egg.raw.AssetCategory)
+    local config = AssetsDir and category and AssetsDir[category]
+    if type(config) == "table" then
+        for _, field in ipairs({ "Rarity", "RarityName", "Tier", "RarityTier" }) do
+            local value = config[field]
+            if type(value) == "string" then
+                return value
+            end
+        end
+    end
+    local raw = egg.raw
+    if type(raw) == "table" then
+        for _, field in ipairs({ "Rarity", "RarityName", "Tier" }) do
+            if type(raw[field]) == "string" then
+                return raw[field]
+            end
+        end
+    end
+    return nil
+end
+
+local function eggIncome(egg)
+    local category = egg.category or (egg.raw and egg.raw.AssetCategory)
+    local config = AssetsDir and category and AssetsDir[category]
+    if type(config) == "table" then
+        for _, field in ipairs({ "Income", "IncomePerSecond", "Value", "Price" }) do
+            if type(config[field]) == "number" then
+                return config[field]
+            end
+        end
+    end
+    return 0
+end
+
+local RARITY_RANK = {
+    common = 1,
+    uncommon = 2,
+    rare = 3,
+    epic = 4,
+    legendary = 5,
+    mythic = 6,
+    divine = 7,
+    secret = 8,
+    celestial = 9,
+    transcendent = 10,
+    exclusive = 11,
+}
+
+local function rarityRank(egg)
+    local rarity = eggRarity(egg)
+    if not rarity then
+        return 0
+    end
+    local lower = string.lower(rarity)
+    for key, rank in pairs(RARITY_RANK) do
+        if string.find(lower, key, 1, true) then
+            return rank
+        end
+    end
+    return 0
+end
+
+local function eggDisplayName(egg)
+    local category = egg.category or (egg.raw and egg.raw.AssetCategory)
+    local name = tostring(category or egg.uid or "Egg")
+    return (string.gsub(name, "_", " "))
+end
+
+local function refreshEggs(force)
+    if not force and os.clock() - State.LastScan < 1.5 then
+        return State.Eggs
+    end
+    State.LastScan = os.clock()
+
+    local list = {}
+    local models = eggModels()
+    local records = eggSnapshot()
+
+    if #records > 0 then
+        for _, record in ipairs(records) do
+            local model = models[record.uid]
+            table.insert(list, {
+                uid = record.uid,
+                raw = record.raw,
+                area = record.area,
+                category = record.category,
+                model = model,
+                position = eggPosition(model),
+            })
+        end
+    else
+        for uid, model in pairs(models) do
+            table.insert(list, {
+                uid = uid,
+                model = model,
+                position = eggPosition(model),
+            })
+        end
+    end
+
+    State.Eggs = list
+    return list
+end
+
+local function eggDistance(egg)
+    local root = getRoot()
+    if not root or not egg.position or not root.Position then
+        return math.huge
+    end
+    return (egg.position - root.Position).Magnitude
+end
+
+local function pickEgg(biomeName)
+    local eggs = refreshEggs(false)
+    local root = getRoot()
+    if not root or #eggs == 0 then
+        return nil
+    end
+
+    local area = biomeName and guardAreas()[biomeName] or nil
+    local center = areaCenter(area)
+    local radius = getNumber("BiomeRadius", 900)
+    local pool = {}
+
+    for _, egg in ipairs(eggs) do
+        if egg.position then
+            if center then
+                if (egg.position - center).Magnitude <= radius then
+                    table.insert(pool, egg)
+                end
+            else
+                table.insert(pool, egg)
+            end
+        end
+    end
+
+    if #pool == 0 then
+        pool = eggs
+    end
+    if #pool == 0 then
+        return nil
+    end
+
+    local preference = getFlag("EggPreference", "Closest")
+    table.sort(pool, function(a, b)
+        if preference == "Rarest" then
+            local rankA, rankB = rarityRank(a), rarityRank(b)
+            if rankA ~= rankB then
+                return rankA > rankB
+            end
+        elseif preference == "Richest" then
+            local incomeA, incomeB = eggIncome(a), eggIncome(b)
+            if incomeA ~= incomeB then
+                return incomeA > incomeB
+            end
+        end
+        return eggDistance(a) < eggDistance(b)
+    end)
+
+    return pool[1]
+end
+
+--------------------------------------------------------------------------------
+-- FARM
+--------------------------------------------------------------------------------
+
+local function bestBiome()
+    local chosen = getFlag("FarmBiome", "Auto")
+    if chosen and chosen ~= "Auto" then
+        return chosen
+    end
+    local speed = speedValue()
+    local bestName, bestGate = nil, -1
+    for name, gate in pairs(biomeGates()) do
+        if gate <= speed and gate > bestGate then
+            bestName, bestGate = name, gate
+        end
+    end
+    return bestName
+end
+
+local function carrying()
+    return State.Carrying == true
+end
+
+local function setCarrying(value, uid)
+    State.Carrying = value == true
+    State.CarriedUid = value and uid or nil
+    State.CarrySince = value and os.clock() or nil
+end
+
+local function grabEgg(egg)
+    if not egg then
+        return false
+    end
+
+    local mode = getFlag("GrabMode", "Remote")
+    if mode == "Prompt" then
+        Bridge.Prompt("steal")
+        task.wait(0.2)
+        if carrying() then
+            return true
+        end
+    end
+
+    local slotKey = nil
+    if egg.raw and egg.raw.AreaId and egg.raw.NestId then
+        slotKey = tostring(egg.raw.AreaId) .. ":" .. tostring(egg.raw.NestId)
+    end
+
+    if eggCarry(egg.uid, slotKey) then
+        setCarrying(true, egg.uid)
+        return true
+    end
+
+    if Bridge.Prompt("steal") or Bridge.Prompt("carry") or Bridge.Prompt("grab") then
+        task.wait(0.25)
+        setCarrying(true, egg.uid)
+        return true
+    end
+
+    return false
+end
+
+local function placeSpot(center)
+    local radius = getNumber("PlaceRadius", 16)
+    local angle = math.random() * math.pi * 2
+    local distance = math.random() * radius
+    local offset = Vector3.new(math.cos(angle) * distance, 2, math.sin(angle) * distance)
+    return CFrame.new(center + offset)
+end
+
+local function placedEggs()
+    local placed = {}
+    local renders = findChild(Workspace, "PlacedEggRenders")
+    if not renders then
+        return placed
+    end
+    local prefix = tostring(LocalPlayer.UserId) .. "_"
+    for _, model in ipairs(renders:GetChildren()) do
+        if string.find(model.Name, prefix, 1, true) == 1 then
+            placed[string.sub(model.Name, #prefix + 1)] = true
+        end
+    end
+    return placed
+end
+
+local function placeOwned()
+    local center = plotCenter()
+    if not center then
+        return 0
+    end
+    local owned = ownedEggs()
+    local placed = placedEggs()
+    local count = 0
+    for uid in pairs(owned) do
+        if not placed[uid] and count < 12 then
+            local cframe = placeSpot(center)
+            local ok = eggPlace(uid, cframe, cframe)
+            if ok then
+                count = count + 1
+                State.Placed = State.Placed + 1
+            end
+            task.wait(0.08)
+        end
+    end
+    return count
+end
+
+local function hatchReady()
+    local owned = ownedEggs()
+    local hatched = 0
+    for uid in pairs(owned) do
+        if eggReady(uid) then
+            if eggHatch(uid) then
+                task.delay(0.4, function()
+                    eggFinishHatch(uid)
+                end)
+                hatched = hatched + 1
+                State.Hatched = State.Hatched + 1
+            end
+            task.wait(0.12)
+        end
+    end
+    return hatched
+end
+
+local function farmStep()
+    if carrying() then
+        if not getBool("AutoPlace", true) then
+            eggDrop()
+            setCarrying(false)
+            setStatus("Dropped egg (auto plant off)", "DROP")
             return
         end
-    end
-    notify("Server Hop", "No other server with free slots was found.", "warning", 4)
-end
 
-local function rejoin()
-    local ok = pcall(function()
-        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
-    end)
-    if not ok then
-        notify("Rejoin", "Rejoin failed — try again from the Roblox menu.", "error", 4)
-    end
-end
-
-local function copyJobId()
-    if type(setclipboard) == "function" then
-        pcall(setclipboard, game.JobId)
-        notify("Job ID", "Copied to clipboard.", "success", 3)
-    else
-        notify("Job ID", tostring(game.JobId), "info", 5)
-    end
-end
-
---------------------------------------------------------------------------------
--- AUTOMATION CONTROL
---------------------------------------------------------------------------------
-
-local function startAutoSteal()
-    if State.Running then
-        return
-    end
-    State.Running = true
-    State.StartedAt = os.clock()
-    setStatus("Starting", "RUN")
-    if UiRefs.AutoStealToggle then
-        UiRefs.AutoStealToggle:Set(true, true)
-    end
-    notify("Akyris Steal an Egg", "Auto Steal <b>started</b>.", "success", 3)
-end
-
-local function stopAutoSteal()
-    if not State.Running then
-        return
-    end
-    State.Running = false
-    setStatus("Stopped", "IDLE")
-    if UiRefs.AutoStealToggle then
-        UiRefs.AutoStealToggle:Set(false, true)
-    end
-    local humanoid = getHumanoid()
-    local root = getRoot()
-    if humanoid and root then
-        humanoid:MoveTo(root.Position)
-    end
-    notify("Akyris Steal an Egg", "Auto Steal <b>stopped</b>.", "warning", 3)
-end
-
-local function teleportToNearestEgg()
-    refreshEggCache(true)
-    local egg = nearestEgg(getNumber("StealRange", 150)) or State.Eggs[1]
-    if not egg then
-        notify("Egg Radar", "No eggs detected in this world.", "warning", 3)
-        return
-    end
-    if teleportTo(egg.Position) then
-        notify("Egg Radar", "Teleported to <b>" .. egg.Name .. "</b>.", "success", 3)
-    else
-        notify("Egg Radar", "Teleport failed.", "error", 3)
-    end
-end
-
-local function teleportToSelectedEgg()
-    local label = tostring(getFlag("EggTarget", "None"))
-    local egg = State.EggLabels[label]
-    if not egg then
-        notify("Egg Radar", "Pick an egg from the list first, then press Refresh.", "warning", 3)
-        return
-    end
-    if teleportTo(egg.Position) then
-        notify("Egg Radar", "Teleported to <b>" .. egg.Name .. "</b>.", "success", 3)
-    end
-end
-
-local function refreshEggList()
-    refreshEggCache(true)
-    local labels = {}
-    local map = {}
-    for _, egg in ipairs(State.Eggs) do
-        local label = string.format("%s  [%dm]", egg.Name, math.floor(eggDistance(egg)))
-        local unique = label
-        local index = 2
-        while map[unique] do
-            unique = string.format("%s (%d)", label, index)
-            index += 1
+        local center = plotCenter()
+        if not center then
+            setStatus("No plot found", "ERR")
+            return
         end
-        map[unique] = egg
-        table.insert(labels, unique)
+
+        travelTo(center)
+        local placed = placeOwned()
+        if placed > 0 then
+            setStatus("Planted " .. placed .. " egg(s)", "PLACE")
+        end
+        if getBool("AutoHatch", true) then
+            hatchReady()
+        end
+        if getBool("AutoEquipBest", true) then
+            equipBest()
+        end
+
+        if placed > 0 then
+            setCarrying(false)
+        elseif State.CarrySince and os.clock() - State.CarrySince > 10 then
+            eggDrop()
+            setCarrying(false)
+            setStatus("Egg dropped after failed plant", "DROP")
+        end
+        State.FarmState = "Idle"
+        return
     end
-    table.sort(labels)
-    if #labels == 0 then
-        labels = { "No eggs found" }
+
+    local biome = bestBiome()
+    local egg = pickEgg(biome)
+    if not egg then
+        setStatus("No eggs in reach", "IDLE")
+        State.FarmState = "Idle"
+        return
     end
-    State.EggLabels = map
-    if UiRefs.EggDropdown then
-        UiRefs.EggDropdown:Refresh(labels, true)
-    end
-    if UiRefs.EggCountCard then
-        UiRefs.EggCountCard:Set(tostring(#State.Eggs), "LIVE")
+
+    setStatus("Stealing " .. eggDisplayName(egg), "STEAL")
+    State.FarmState = "Travel"
+    travelTo(egg.position, 10)
+
+    State.FarmState = "Grab"
+    if grabEgg(egg) then
+        State.Stolen = State.Stolen + 1
+        State.FailStreak = 0
+        setStatus("Carrying " .. eggDisplayName(egg), "CARRY")
+    else
+        State.FailStreak = (State.FailStreak or 0) + 1
+        State.Failed = State.Failed + 1
+        setStatus("Grab failed", "FAIL")
     end
 end
 
-local function rescanWorld()
-    refreshEggCache(true)
-    refreshEggList()
-    notify("Egg Radar", string.format("Scan complete — <b>%d</b> eggs found.", #State.Eggs), "info", 3)
+local function farmLoop()
+    while State.Alive do
+        if Farm.Enabled then
+            local ok, err = pcall(farmStep)
+            if not ok then
+                Bridge.Notes.LastError = tostring(err)
+            end
+            task.wait(getNumber("FarmDelay", 0.4))
+        else
+            task.wait(0.3)
+        end
+    end
 end
+
+local function startFarm()
+    Farm.Enabled = true
+    setStatus("Farming", "RUN")
+end
+
+local function stopFarm()
+    Farm.Enabled = false
+    setStatus("Idle", "IDLE")
+end
+
+--------------------------------------------------------------------------------
+-- TREADMILL / UPGRADES
+--------------------------------------------------------------------------------
+
+local function treadmillTick()
+    if Farm.Enabled then
+        return
+    end
+    if not Treadmill.Enabled then
+        if Treadmill.Active then
+            invokeEndpoint("TreadmillOff")
+            Treadmill.Active = false
+        end
+        return
+    end
+
+    local bottom = treadmillBottom()
+    if not bottom then
+        return
+    end
+
+    local root = getRoot()
+    if not root then
+        return
+    end
+
+    if (root.Position - bottom.Position).Magnitude > 8 then
+        travelTo(bottom.Position, 8)
+        return
+    end
+
+    if not Treadmill.Active and os.clock() - Treadmill.LastEquip > 1.5 then
+        Treadmill.LastEquip = os.clock()
+        if invokeEndpoint("TreadmillOn") == true then
+            Treadmill.Active = true
+            setStatus("Training on treadmill", "TRAIN")
+        end
+    end
+end
+
+local function saveData()
+    if not SaveMod or type(SaveMod.Get) ~= "function" then
+        return nil
+    end
+    local ok, save = pcall(SaveMod.Get, LocalPlayer, false)
+    return ok and type(save) == "table" and save or nil
+end
+
+local function upgradeTick()
+    local save = saveData()
+    if not save then
+        return
+    end
+    local money = tonumber(save.Money) or 0
+
+    if getBool("AutoBaseUpgrade", false) and BasesDir then
+        local level = tonumber(save.BaseUpgradeLevel) or 1
+        local nextConfig = BasesDir.BASES and BasesDir.BASES[level + 1]
+        if nextConfig and money >= (tonumber(nextConfig.Cost) or math.huge) then
+            fireEndpoint("BaseUpgrade")
+            setStatus("Base upgraded to Lv " .. tostring(level + 1), "UPGRADE")
+        end
+    end
+
+    if getBool("AutoTreadmillUpgrade", false) and TreadmillsDir then
+        local level = tonumber(save.TreadmillUpgradeLevel) or 1
+        if type(TreadmillsDir.GetByUpgradeLevel) == "function" then
+            local ok, nextConfig = pcall(TreadmillsDir.GetByUpgradeLevel, level + 1)
+            if ok and type(nextConfig) == "table" and nextConfig._id then
+                if money >= (tonumber(nextConfig.Price) or math.huge) then
+                    if invokeEndpoint("TreadmillUpgrade", nextConfig._id) == true then
+                        setStatus("Treadmill upgraded", "UPGRADE")
+                    end
+                end
+            end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- ESP REFRESH
+--------------------------------------------------------------------------------
+
+local function refreshEggEsp()
+    if not getBool("EggESP", false) then
+        clearRegistry(Esp.Eggs)
+        return
+    end
+    local eggs = refreshEggs(false)
+    local style = espStyle()
+    local color = getColor("EggESPColor", Color3.fromRGB(255, 196, 61))
+    local maxDistance = getNumber("EspMaxDistance", 4000)
+    local seen = {}
+
+    for _, egg in ipairs(eggs) do
+        local adornee = egg.model
+        if adornee and adornee.Parent and eggDistance(egg) <= maxDistance then
+            seen[egg.uid] = true
+            local entry = Esp.Eggs[egg.uid]
+            if not entry then
+                entry = {}
+                if style ~= "Highlight" then
+                    entry.billboard, entry.label = createBillboard(adornee, color)
+                end
+                if style ~= "Billboard" then
+                    entry.highlight = createHighlight(adornee, color, Esp.EggAlpha)
+                end
+                Esp.Eggs[egg.uid] = entry
+            end
+            if entry.billboard then
+                entry.billboard.MaxDistance = maxDistance
+            end
+            if entry.label then
+                local rarity = eggRarity(egg)
+                local parts = { eggDisplayName(egg) }
+                if rarity then
+                    table.insert(parts, rarity)
+                end
+                if egg.area then
+                    table.insert(parts, tostring(egg.area))
+                end
+                table.insert(parts, formatDistance(eggDistance(egg)))
+                entry.label.Text = table.concat(parts, " · ")
+            end
+        end
+    end
+
+    for uid, entry in pairs(Esp.Eggs) do
+        if not seen[uid] then
+            if entry.billboard then
+                entry.billboard:Destroy()
+            end
+            if entry.highlight then
+                entry.highlight:Destroy()
+            end
+            Esp.Eggs[uid] = nil
+        end
+    end
+end
+
+local function refreshGuardEsp()
+    if not getBool("GuardESP", false) then
+        clearRegistry(Esp.Guards)
+        return
+    end
+    local color = Color3.fromRGB(255, 80, 80)
+    local seen = {}
+    for name, area in pairs(guardAreas()) do
+        local guard = areaGuard(area)
+        if guard then
+            seen[name] = true
+            local entry = Esp.Guards[name]
+            if not entry then
+                local adornee = guard.PrimaryPart or guard:FindFirstChildWhichIsA("BasePart", true) or guard
+                entry = { highlight = createHighlight(adornee, color, 0.4) }
+                entry.billboard, entry.label = createBillboard(adornee, color, 13)
+                entry.label.Text = "Guard · " .. name
+                Esp.Guards[name] = entry
+            end
+        end
+    end
+    for name, entry in pairs(Esp.Guards) do
+        if not seen[name] then
+            if entry.billboard then
+                entry.billboard:Destroy()
+            end
+            if entry.highlight then
+                entry.highlight:Destroy()
+            end
+            Esp.Guards[name] = nil
+        end
+    end
+end
+
+local function refreshPlayerEsp()
+    if not getBool("PlayerESP", false) then
+        clearRegistry(Esp.Players)
+        return
+    end
+    local color = getColor("PlayerESPColor", Color3.fromRGB(120, 200, 255))
+    local seen = {}
+    local root = getRoot()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local head = player.Character:FindFirstChild("Head")
+            local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+            if head and humanoid and humanoid.Health > 0 then
+                seen[player.Name] = true
+                local entry = Esp.Players[player.Name]
+                if not entry then
+                    entry = {}
+                    entry.billboard, entry.label = createBillboard(head, color, 13)
+                    entry.highlight = createHighlight(player.Character, color, Esp.PlayerAlpha)
+                    Esp.Players[player.Name] = entry
+                end
+                local distance = root and (head.Position - root.Position).Magnitude or 0
+                entry.label.Text = player.Name .. " · " .. formatDistance(distance)
+            end
+        end
+    end
+    for name, entry in pairs(Esp.Players) do
+        if not seen[name] then
+            if entry.billboard then
+                entry.billboard:Destroy()
+            end
+            if entry.highlight then
+                entry.highlight:Destroy()
+            end
+            Esp.Players[name] = nil
+        end
+    end
+end
+
+local function espLoop()
+    while State.Alive do
+        pcall(refreshEggEsp)
+        pcall(refreshGuardEsp)
+        pcall(refreshPlayerEsp)
+        task.wait(0.45)
+    end
+end
+
 
 --------------------------------------------------------------------------------
 -- WINDOW
 --------------------------------------------------------------------------------
 
+local UiRefs = {}
+local EggIndex = {}
+local eggOptions = { "None" }
+local refreshEggList
+
+local isTargetGame = game.PlaceId == GAME.PlaceId or game.GameId == GAME.UniverseId
+
+local function bridgeReport()
+    local lines = {}
+    table.insert(lines, string.format("place %s · universe %s · %s",
+        tostring(game.PlaceId), tostring(game.GameId), isTargetGame and GAME.Name or "unrecognised game"))
+    for _, key in ipairs({ "Snapshot", "Carry", "Drop", "Place", "Hatch", "FinishHatch", "EquipBest", "TreadmillOn", "TreadmillOff", "BaseUpgrade", "TreadmillUpgrade" }) do
+        table.insert(lines, string.format("%-16s %s", key, Bridge.Endpoints[key] or "not found"))
+    end
+    for _, key in ipairs({ "Remotes", "EggCmds", "Save", "Bases", "Treadmills", "Assets" }) do
+        table.insert(lines, string.format("module %-10s %s", key, Bridge.Modules[key] and "ok" or "missing"))
+    end
+    return table.concat(lines, "\n")
+end
+
 local Window = Akyris:CreateWindow({
     Name = "Akyris Steal an Egg",
-    Subtitle = "v1.0 · Akyris UI v" .. AkyrisVersion,
+    Subtitle = "v2.0 · Akyris UI v" .. AkyrisVersion,
     Theme = "Obsidian Glass",
-    Size = Vector2.new(820, 540),
+    Size = Vector2.new(880, 580),
     ToggleKey = Enum.KeyCode.RightShift,
     Watermark = true,
     KeybindHUD = true,
@@ -1206,12 +1691,12 @@ local Window = Akyris:CreateWindow({
     Loader = {
         Enabled = true,
         Title = "Akyris Steal an Egg",
-        Subtitle = "v1.0 · Akyris UI v" .. AkyrisVersion,
+        Subtitle = "v2.0 · Akyris UI v" .. AkyrisVersion,
         StepDelay = 0.22,
         Steps = {
             "Loading Akyris UI from " .. UI_LIBRARY.Url,
-            "Scanning world for eggs...",
-            "Wiring automation modules...",
+            "Reading the game bridge...",
+            "Scanning biomes and eggs...",
             "Ready.",
         },
     },
@@ -1222,83 +1707,81 @@ if not Window then
 end
 
 UiRefs.Window = Window
+Window:AddCategory("Main")
 
 --------------------------------------------------------------------------------
 -- DASHBOARD
 --------------------------------------------------------------------------------
 
-Window:AddCategory("Main")
-
 local DashTab = Window:AddTab({
     Name = "Dashboard",
     Icon = "dashboard",
     Title = "Akyris Steal an Egg",
-    Description = "Auto steal, carry and deposit eggs. Ctrl+K searches, « collapses the sidebar.",
-    Badge = "v1.0",
+    Description = "Speed-gated egg theft for Steal An Egg. Ctrl+K searches, « collapses the sidebar.",
+    Badge = "v2.0",
 })
 
 local SessionSec = DashTab:AddSection({ Name = "Session", Side = "Left" })
-UiRefs.StatusCard = SessionSec:AddStatCard({
-    Name = "Status",
-    Value = "Idle",
-    Delta = "IDLE",
-    Icon = "clock",
-})
-UiRefs.EggCountCard = SessionSec:AddStatCard({
-    Name = "Eggs In World",
-    Value = "0",
-    Delta = "LIVE",
-    Icon = "diamond",
-})
-UiRefs.StealCard = SessionSec:AddStatCard({
-    Name = "Eggs Stolen",
-    Value = "0",
-    Delta = "+0",
-    Icon = "crown",
-})
-UiRefs.RuntimeCard = SessionSec:AddStatCard({
-    Name = "Session Runtime",
-    Value = "00:00",
-    Delta = "LIVE",
-    Icon = "time",
-})
+UiRefs.StatusCard = SessionSec:AddStatCard({ Name = "Status", Value = "Idle", Delta = "IDLE", Icon = "clock" })
+UiRefs.SpeedCard = SessionSec:AddStatCard({ Name = "Speed", Value = "0", Delta = "STAT", Icon = "player" })
+UiRefs.EggCard = SessionSec:AddStatCard({ Name = "Eggs In Field", Value = "0", Delta = "LIVE", Icon = "diamond" })
+UiRefs.StolenCard = SessionSec:AddStatCard({ Name = "Eggs Stolen", Value = "0", Delta = "+0", Icon = "crown" })
+UiRefs.PlacedCard = SessionSec:AddStatCard({ Name = "Eggs Planted", Value = "0", Delta = "+0", Icon = "world" })
+UiRefs.HatchedCard = SessionSec:AddStatCard({ Name = "Eggs Hatched", Value = "0", Delta = "+0", Icon = "bell" })
+UiRefs.MoneyCard = SessionSec:AddStatCard({ Name = "Money", Value = "0", Delta = "SAVE", Icon = "coin" })
 UiRefs.GoalBar = SessionSec:AddProgressBar({
     Name = "Session Goal",
     Value = 0,
     Max = 50,
     ShowPercent = true,
-    Tooltip = "Eggs stolen toward the goal set in the Steal tab",
+    Tooltip = "Eggs stolen toward the goal set in the Farm tab",
 })
 
 local QuickSec = DashTab:AddSection({ Name = "Quick Actions", Side = "Right" })
 QuickSec:AddButton({
-    Name = "Start Auto Steal",
-    Description = "Begins the steal → carry → deposit loop",
+    Name = "Start Auto Farm",
+    Description = "Steal, carry home, plant and hatch",
     Style = "primary",
     Icon = "play",
-    Callback = startAutoSteal,
+    Callback = startFarm,
 })
 QuickSec:AddButton({
-    Name = "Stop Auto Steal",
+    Name = "Stop Auto Farm",
     Style = "danger",
     Icon = "pause",
-    Callback = stopAutoSteal,
+    Callback = stopFarm,
 })
 QuickSec:AddButton({
-    Name = "Teleport To Nearest Egg",
-    Icon = "target",
-    Callback = teleportToNearestEgg,
+    Name = "Plant All Eggs",
+    Description = "Places every unplanted egg in your pen",
+    Icon = "world",
+    Callback = function()
+        local count = placeOwned()
+        notify("Akyris Steal an Egg", "Planted " .. tostring(count) .. " egg(s).", "success", 3)
+    end,
 })
 QuickSec:AddButton({
-    Name = "Rescan World",
-    Icon = "refresh",
-    Callback = rescanWorld,
-})
-QuickSec:AddButton({
-    Name = "Send Test Notification",
+    Name = "Hatch Ready Eggs",
     Icon = "bell",
     Callback = function()
-        notify("Akyris Steal an Egg", "Interface is responsive.", "success", 3)
+        local count = hatchReady()
+        notify("Akyris Steal an Egg", "Hatched " .. tostring(count) .. " egg(s).", "success", 3)
+    end,
+})
+QuickSec:AddButton({
+    Name = "Equip Best Pet",
+    Icon = "crown",
+    Callback = function()
+        local ok = equipBest()
+        notify("Akyris Steal an Egg", ok and "Equipped your best pet." or "Equip endpoint unavailable.", ok and "success" or "warning", 3)
+    end,
+})
+QuickSec:AddButton({
+    Name = "Refresh Egg Radar",
+    Icon = "refresh",
+    Callback = function()
+        refreshEggs(true)
+        notify("Akyris Steal an Egg", "Radar refreshed.", "info", 2)
     end,
 })
 QuickSec:AddLabel({
@@ -1308,136 +1791,157 @@ QuickSec:AddLabel({
     Tooltip = "Loaded from " .. tostring(AkyrisSource),
 })
 
---------------------------------------------------------------------------------
--- STEAL TAB
---------------------------------------------------------------------------------
-
-local StealTab = Window:AddTab({
-    Name = "Steal",
-    Icon = "target",
-    Title = "Steal Automation",
-    Description = "Grab eggs, carry them home, deposit — then repeat.",
+local BridgeSec = DashTab:AddSection({ Name = "Game Bridge", Side = "Right" })
+BridgeSec:AddParagraph({
+    Title = isTargetGame and "Steal An Egg detected" or "Game not recognised",
+    Content = isTargetGame
+        and "Endpoints resolved from the live place. If a feature stops answering after a game update, copy this report."
+        or "This script is written for place " .. tostring(GAME.PlaceId) .. ". Features will stay idle here.",
 })
-
-local AutoSec = StealTab:AddSection({ Name = "Automation", Side = "Left" })
-UiRefs.AutoStealToggle = AutoSec:AddToggle({
-    Name = "Auto Steal",
-    Description = "Full steal loop with automatic deposit",
-    Default = false,
-    Flag = "AutoSteal",
-    Tooltip = "Walks/teleports to the nearest egg, grabs it and deposits it",
-    Callback = function(enabled)
-        Flags.AutoSteal = enabled
-        if enabled then
-            startAutoSteal()
+BridgeSec:AddButton({
+    Name = "Copy Bridge Report",
+    Icon = "copy",
+    Callback = function()
+        if copyText(bridgeReport()) then
+            notify("Akyris Steal an Egg", "Bridge report copied.", "success", 3)
         else
-            stopAutoSteal()
+            notify("Akyris Steal an Egg", "Clipboard unavailable in this executor.", "warning", 3)
         end
     end,
 })
-UiRefs.AutoStealToggle:AddKeybind({ Default = Enum.KeyCode.None, Mode = "Toggle", Flag = "AutoStealKey" })
 
-AutoSec:AddToggle({
-    Name = "Auto Deposit",
-    Description = "Carry the egg to the nearest deposit point",
-    Default = true,
-    Flag = "AutoDeposit",
+--------------------------------------------------------------------------------
+-- FARM TAB
+--------------------------------------------------------------------------------
+
+local FarmTab = Window:AddTab({
+    Name = "Farm",
+    Icon = "target",
+    Title = "Auto Farm",
+    Description = "Pick the best unlocked biome, carry an egg home, plant and hatch it.",
+    Badge = "CORE",
+})
+
+local AutoSec = FarmTab:AddSection({ Name = "Automation", Side = "Left" })
+UiRefs.FarmToggle = AutoSec:AddToggle({
+    Name = "Auto Farm",
+    Description = "Steal → carry home → plant → hatch loop",
+    Default = false,
+    Flag = "AutoFarm",
     Callback = function(enabled)
-        Flags.AutoDeposit = enabled
+        if enabled then
+            startFarm()
+        else
+            stopFarm()
+        end
     end,
+})
+UiRefs.FarmToggle:AddKeybind({ Default = Enum.KeyCode.None, Mode = "Toggle", Flag = "AutoFarmKey" })
+
+AutoSec:AddSegmented({
+    Name = "Travel Mode",
+    Options = { "Teleport", "Walk" },
+    Default = "Teleport",
+    Flag = "TravelMode",
+    Tooltip = "Teleport crosses biomes instantly; Walk is slower but looks human",
 })
 AutoSec:AddSegmented({
-    Name = "Travel Method",
-    Options = { "Walk", "Teleport" },
-    Default = "Walk",
-    Flag = "StealMethod",
-    Tooltip = "Teleport is faster but can be reverted by server anti-cheat",
+    Name = "Grab Mode",
+    Options = { "Remote", "Prompt" },
+    Default = "Remote",
+    Flag = "GrabMode",
+    Tooltip = "Remote calls the carry endpoint, Prompt fires the in-world ProximityPrompt",
 })
-AutoSec:AddSlider({
-    Name = "Steal Range",
-    Min = 20,
-    Max = 600,
-    Increment = 10,
-    Default = 150,
-    Suffix = " m",
-    Flag = "StealRange",
+AutoSec:AddDropdown({
+    Name = "Egg Preference",
+    Options = { "Closest", "Rarest", "Richest" },
+    Default = "Closest",
+    Flag = "EggPreference",
+    Tooltip = "How the next target is chosen inside the biome",
 })
-AutoSec:AddSlider({
-    Name = "Steal Delay",
-    Min = 0.1,
-    Max = 3,
-    Increment = 0.1,
-    Default = 0.5,
-    Suffix = " s",
-    Flag = "StealDelay",
+AutoSec:AddToggle({ Name = "Auto Plant", Description = "Plant carried and stored eggs in your pen", Default = true, Flag = "AutoPlace" })
+AutoSec:AddToggle({ Name = "Auto Hatch", Description = "Hatch every egg that is ready", Default = true, Flag = "AutoHatch" })
+AutoSec:AddToggle({ Name = "Auto Equip Best", Description = "Wear the strongest pet after hatching", Default = true, Flag = "AutoEquipBest" })
+AutoSec:AddSlider({ Name = "Farm Delay", Min = 0.1, Max = 2, Increment = 0.1, Default = 0.4, Suffix = " s", Flag = "FarmDelay" })
+AutoSec:AddSlider({ Name = "Plant Radius", Min = 6, Max = 40, Increment = 1, Default = 16, Suffix = " studs", Flag = "PlaceRadius" })
+AutoSec:AddSlider({ Name = "Session Goal", Min = 10, Max = 500, Increment = 10, Default = 50, Suffix = " eggs", Flag = "SessionGoal" })
+
+local BiomeSec = FarmTab:AddSection({ Name = "Biomes", Side = "Right" })
+local biomeOptionList = { "Auto" }
+do
+    local gates = biomeGates()
+    local names = {}
+    for name in pairs(gates) do
+        table.insert(names, name)
+    end
+    table.sort(names, function(a, b)
+        return gates[a] < gates[b]
+    end)
+    for _, name in ipairs(names) do
+        table.insert(biomeOptionList, name)
+    end
+end
+
+UiRefs.BiomeDropdown = BiomeSec:AddDropdown({
+    Name = "Target Biome",
+    Options = biomeOptionList,
+    Default = "Auto",
+    Flag = "FarmBiome",
+    Tooltip = "Auto picks the highest biome your Speed unlocks",
 })
-AutoSec:AddSlider({
-    Name = "Session Goal",
-    Min = 10,
-    Max = 500,
-    Increment = 10,
-    Default = 50,
-    Suffix = " eggs",
-    Flag = "SessionGoal",
+BiomeSec:AddSlider({ Name = "Biome Radius", Min = 200, Max = 2000, Increment = 50, Default = 900, Suffix = " studs", Flag = "BiomeRadius" })
+BiomeSec:AddButton({
+    Name = "Teleport To Biome",
+    Icon = "target",
+    Callback = function()
+        local biome = bestBiome()
+        local area = biome and guardAreas()[biome]
+        local center = areaCenter(area)
+        if center then
+            teleportTo(center)
+            notify("Akyris Steal an Egg", "Travelled to " .. biome .. ".", "info", 2)
+        else
+            notify("Akyris Steal an Egg", "Biome not found in this server.", "warning", 3)
+        end
+    end,
+})
+BiomeSec:AddButton({
+    Name = "Teleport To Nearest Egg",
+    Icon = "diamond",
+    Callback = function()
+        local egg = pickEgg(bestBiome())
+        if egg and egg.position then
+            teleportTo(egg.position)
+        else
+            notify("Akyris Steal an Egg", "No egg found.", "warning", 2)
+        end
+    end,
 })
 
-local SideSec = StealTab:AddSection({ Name = "Secondary Tasks", Side = "Right" })
-SideSec:AddToggle({
-    Name = "Auto Hatch",
-    Description = "Fires the nearest hatch/open prompt",
+local ProgSec = FarmTab:AddSection({ Name = "Progression", Side = "Right" })
+UiRefs.TreadmillToggle = ProgSec:AddToggle({
+    Name = "Auto Treadmill",
+    Description = "Stand on your treadmill and keep it active",
     Default = false,
-    Flag = "AutoHatch",
+    Flag = "AutoTreadmill",
     Callback = function(enabled)
-        Flags.AutoHatch = enabled
+        Treadmill.Enabled = enabled
+        if not enabled then
+            invokeEndpoint("TreadmillOff")
+            Treadmill.Active = false
+        end
     end,
 })
-SideSec:AddSlider({
-    Name = "Hatch Delay",
-    Min = 0.5,
-    Max = 15,
-    Increment = 0.5,
-    Default = 2,
-    Suffix = " s",
-    Flag = "HatchDelay",
-    DependsOn = { Flag = "AutoHatch", Value = true },
-})
-SideSec:AddToggle({
-    Name = "Auto Sell",
-    Description = "Fires the nearest sell prompt",
-    Default = false,
-    Flag = "AutoSell",
-    Callback = function(enabled)
-        Flags.AutoSell = enabled
+ProgSec:AddToggle({ Name = "Auto Base Upgrade", Description = "Buy the next base tier when affordable", Default = false, Flag = "AutoBaseUpgrade" })
+ProgSec:AddToggle({ Name = "Auto Treadmill Upgrade", Description = "Buy the next treadmill when affordable", Default = false, Flag = "AutoTreadmillUpgrade" })
+ProgSec:AddButton({
+    Name = "Drop Carried Egg",
+    Style = "danger",
+    Icon = "pause",
+    Callback = function()
+        eggDrop()
+        setCarrying(false)
     end,
-})
-SideSec:AddSlider({
-    Name = "Sell Delay",
-    Min = 1,
-    Max = 60,
-    Increment = 1,
-    Default = 5,
-    Suffix = " s",
-    Flag = "SellDelay",
-    DependsOn = { Flag = "AutoSell", Value = true },
-})
-SideSec:AddToggle({
-    Name = "Auto Claim",
-    Description = "Fires the nearest claim/reward prompt",
-    Default = false,
-    Flag = "AutoClaim",
-    Callback = function(enabled)
-        Flags.AutoClaim = enabled
-    end,
-})
-SideSec:AddSlider({
-    Name = "Claim Delay",
-    Min = 2,
-    Max = 120,
-    Increment = 1,
-    Default = 10,
-    Suffix = " s",
-    Flag = "ClaimDelay",
-    DependsOn = { Flag = "AutoClaim", Value = true },
 })
 
 --------------------------------------------------------------------------------
@@ -1447,90 +1951,87 @@ SideSec:AddSlider({
 local EggsTab = Window:AddTab({
     Name = "Eggs",
     Icon = "diamond",
-    Title = "Egg Radar & ESP",
-    Description = "Live egg list, teleports, filters and world highlights.",
+    Title = "Egg Radar",
+    Description = "Every egg in the field with biome, rarity and distance.",
+    Badge = "ESP",
 })
 
-local RadarSec = EggsTab:AddSection({ Name = "Egg Radar", Side = "Left" })
-RadarSec:AddParagraph({
-    Title = "Detected Eggs",
-    Content = "The radar rescans the workspace every few seconds and lists every object whose name matches the egg filter.",
+local RadarSec = EggsTab:AddSection({ Name = "Radar", Side = "Left" })
+UiRefs.EggCountLabel = RadarSec:AddLabel({
+    Text = "No eggs scanned yet",
+    Icon = "diamond",
 })
 UiRefs.EggDropdown = RadarSec:AddDropdown({
     Name = "Egg Targets",
-    Options = { "None" },
+    Options = eggOptions,
     Default = "None",
     Flag = "EggTarget",
-    Tooltip = "Refreshed from the live world scan",
+    Tooltip = "Rebuilt from the live field snapshot",
 })
 RadarSec:AddButton({
     Name = "Refresh Egg List",
     Icon = "refresh",
-    Callback = refreshEggList,
+    Callback = function()
+        refreshEggList()
+        notify("Akyris Steal an Egg", "Radar refreshed.", "info", 2)
+    end,
 })
 RadarSec:AddButton({
     Name = "Teleport To Selected Egg",
     Style = "primary",
     Icon = "target",
-    Callback = teleportToSelectedEgg,
+    Callback = function()
+        local egg = EggIndex[getFlag("EggTarget", "None")]
+        if egg and egg.position then
+            teleportTo(egg.position)
+            notify("Akyris Steal an Egg", "Travelled to " .. eggDisplayName(egg) .. ".", "info", 2)
+        else
+            notify("Akyris Steal an Egg", "Select an egg first.", "warning", 2)
+        end
+    end,
 })
-
-local FilterSec = EggsTab:AddSection({ Name = "Detection Filters", Side = "Left" })
-FilterSec:AddParagraph({
-    Title = "Name Matching",
-    Content = "Comma separated keywords matched against object and prompt names. Tune these if the game uses different labels.",
-})
-FilterSec:AddInput({
-    Name = "Egg Filter",
-    Default = Defaults.Egg,
-    Placeholder = "egg",
-    Flag = "EggFilter",
-})
-FilterSec:AddInput({
-    Name = "Deposit Filter",
-    Default = Defaults.Deposit,
-    Placeholder = "base,deposit,drop",
-    Flag = "DepositFilter",
-})
-FilterSec:AddInput({
-    Name = "Hatch Filter",
-    Default = Defaults.Hatch,
-    Placeholder = "hatch,open,crack",
-    Flag = "HatchFilter",
-})
-FilterSec:AddInput({
-    Name = "Sell Filter",
-    Default = Defaults.Sell,
-    Placeholder = "sell",
-    Flag = "SellFilter",
-})
-FilterSec:AddInput({
-    Name = "Claim Filter",
-    Default = Defaults.Claim,
-    Placeholder = "claim,reward",
-    Flag = "ClaimFilter",
+RadarSec:AddButton({
+    Name = "Steal Selected Egg",
+    Icon = "crown",
+    Callback = function()
+        local egg = EggIndex[getFlag("EggTarget", "None")]
+        if not egg then
+            notify("Akyris Steal an Egg", "Select an egg first.", "warning", 2)
+            return
+        end
+        travelTo(egg.position, 10)
+        if grabEgg(egg) then
+            State.Stolen = State.Stolen + 1
+            notify("Akyris Steal an Egg", "Carrying " .. eggDisplayName(egg) .. ".", "success", 3)
+        else
+            notify("Akyris Steal an Egg", "Grab failed.", "warning", 3)
+        end
+    end,
 })
 
 local EspSec = EggsTab:AddSection({ Name = "Egg ESP", Side = "Right" })
 UiRefs.EggEspToggle = EspSec:AddToggle({
     Name = "Egg ESP",
-    Description = "Highlights every detected egg",
+    Description = "Highlight and label every egg in range",
     Default = true,
     Flag = "EggESP",
     Callback = function(enabled)
-        Flags.EggESP = enabled
         if not enabled then
-            clearRegistry(Esp.EggObjects)
+            clearRegistry(Esp.Eggs)
         end
     end,
 })
 UiRefs.EggEspToggle:AddKeybind({ Default = Enum.KeyCode.E, Mode = "Toggle", Flag = "EggESPKey" })
 UiRefs.EggColorPicker = EspSec:AddColorPicker({
-    Name = "Egg Highlight Color",
+    Name = "Egg Colour",
     Default = Color3.fromRGB(255, 196, 61),
     Alpha = true,
-    DefaultAlpha = 0.25,
+    DefaultAlpha = 0.35,
     Flag = "EggESPColor",
+    Callback = function(_, alpha)
+        Esp.EggAlpha = alpha or 0.35
+        clearRegistry(Esp.Eggs)
+    end,
 })
 EspSec:AddSegmented({
     Name = "Render Style",
@@ -1538,18 +2039,22 @@ EspSec:AddSegmented({
     Default = "Both",
     Flag = "EspStyle",
     Callback = function()
-        clearRegistry(Esp.EggObjects)
+        clearRegistry(Esp.Eggs)
     end,
 })
-EspSec:AddSlider({
-    Name = "Max ESP Distance",
-    Min = 50,
-    Max = 2000,
-    Increment = 50,
-    Default = 500,
-    Suffix = " m",
-    Flag = "EspMaxDistance",
+EspSec:AddSlider({ Name = "Max ESP Distance", Min = 100, Max = 8000, Increment = 100, Default = 4000, Suffix = " studs", Flag = "EspMaxDistance" })
+EspSec:AddToggle({
+    Name = "Guard ESP",
+    Description = "Marks the protector standing over each nest",
+    Default = false,
+    Flag = "GuardESP",
+    Callback = function(enabled)
+        if not enabled then
+            clearRegistry(Esp.Guards)
+        end
+    end,
 })
+
 
 --------------------------------------------------------------------------------
 -- PLAYER TAB
@@ -1558,222 +2063,278 @@ EspSec:AddSlider({
 local PlayerTab = Window:AddTab({
     Name = "Player",
     Icon = "player",
-    Title = "Player & Visuals",
-    Description = "Movement tuning, player ESP and environment tweaks.",
+    Title = "Character",
+    Description = "Movement, visuals and the usual session utilities.",
+    Badge = "MOVE",
 })
 
 local MoveSec = PlayerTab:AddSection({ Name = "Movement", Side = "Left" })
-local SpeedToggle = MoveSec:AddToggle({
-    Name = "Custom Walk Speed",
+UiRefs.SpeedToggle = MoveSec:AddToggle({
+    Name = "WalkSpeed",
+    Description = "Overrides the humanoid walk speed",
     Default = false,
     Flag = "SpeedEnabled",
-    Callback = function(enabled)
-        Flags.SpeedEnabled = enabled
-    end,
 })
-SpeedToggle:AddKeybind({ Default = Enum.KeyCode.None, Mode = "Toggle", Flag = "SpeedKey" })
-MoveSec:AddSlider({
-    Name = "Walk Speed",
-    Min = 16,
-    Max = 250,
-    Increment = 1,
-    Default = 40,
-    Suffix = " ws",
-    Flag = "WalkSpeed",
-    DependsOn = { Flag = "SpeedEnabled", Value = true },
-})
-MoveSec:AddToggle({
-    Name = "Custom Jump Power",
+UiRefs.SpeedToggle:AddKeybind({ Default = Enum.KeyCode.None, Mode = "Toggle", Flag = "SpeedKey" })
+MoveSec:AddSlider({ Name = "WalkSpeed Value", Min = 16, Max = 300, Increment = 1, Default = 60, Flag = "WalkSpeed" })
+UiRefs.JumpToggle = MoveSec:AddToggle({
+    Name = "JumpPower",
+    Description = "Overrides jump height",
     Default = false,
     Flag = "JumpEnabled",
-    Callback = function(enabled)
-        Flags.JumpEnabled = enabled
-    end,
 })
-MoveSec:AddSlider({
-    Name = "Jump Power",
-    Min = 50,
-    Max = 400,
-    Increment = 5,
-    Default = 80,
-    Suffix = " jp",
-    Flag = "JumpPower",
-    DependsOn = { Flag = "JumpEnabled", Value = true },
-})
-MoveSec:AddToggle({
-    Name = "Infinite Jump",
-    Default = false,
-    Flag = "InfJump",
-    Callback = function(enabled)
-        Flags.InfJump = enabled
-    end,
-})
-MoveSec:AddToggle({
-    Name = "Noclip",
-    Description = "Walk through walls and props",
-    Default = false,
-    Flag = "Noclip",
-    Callback = function(enabled)
-        Flags.Noclip = enabled
-    end,
-})
-MoveSec:AddToggle({
-    Name = "Anti-AFK",
-    Default = true,
-    Flag = "AntiAFK",
-    Callback = function(enabled)
-        Flags.AntiAFK = enabled
-    end,
-})
+MoveSec:AddSlider({ Name = "JumpPower Value", Min = 50, Max = 400, Increment = 5, Default = 120, Flag = "JumpPower" })
+UiRefs.InfJumpToggle = MoveSec:AddToggle({ Name = "Infinite Jump", Default = false, Flag = "InfJump" })
+UiRefs.InfJumpToggle:AddKeybind({ Default = Enum.KeyCode.None, Mode = "Toggle", Flag = "InfJumpKey" })
+MoveSec:AddToggle({ Name = "Noclip", Description = "Walks through parts while held on", Default = false, Flag = "Noclip" })
 
-local VisualSec = PlayerTab:AddSection({ Name = "Visuals & Session", Side = "Right" })
-VisualSec:AddToggle({
+local VisualSec = PlayerTab:AddSection({ Name = "Visuals & Utility", Side = "Right" })
+UiRefs.PlayerEspToggle = VisualSec:AddToggle({
     Name = "Player ESP",
-    Description = "Name, distance and highlight for other players",
     Default = false,
     Flag = "PlayerESP",
     Callback = function(enabled)
-        Flags.PlayerESP = enabled
         if not enabled then
-            clearRegistry(Esp.PlayerObjects)
+            clearRegistry(Esp.Players)
         end
     end,
 })
 UiRefs.PlayerColorPicker = VisualSec:AddColorPicker({
-    Name = "Player ESP Color",
-    Default = Color3.fromRGB(56, 189, 248),
+    Name = "Player Colour",
+    Default = Color3.fromRGB(120, 200, 255),
     Alpha = true,
-    DefaultAlpha = 0.2,
+    DefaultAlpha = 0.3,
     Flag = "PlayerESPColor",
+    Callback = function(_, alpha)
+        Esp.PlayerAlpha = alpha or 0.3
+        clearRegistry(Esp.Players)
+    end,
 })
 VisualSec:AddToggle({
     Name = "Fullbright",
     Default = false,
     Flag = "Fullbright",
-    Callback = function(enabled)
-        Flags.Fullbright = enabled
-        setFullbright(enabled)
-    end,
+    Callback = setFullbright,
 })
 VisualSec:AddToggle({
     Name = "No Fog",
     Default = false,
     Flag = "NoFog",
-    Callback = function(enabled)
-        Flags.NoFog = enabled
-        setNoFog(enabled)
-    end,
+    Callback = setNoFog,
+})
+VisualSec:AddToggle({
+    Name = "Anti-AFK",
+    Description = "Keeps you in the server while idle",
+    Default = true,
+    Flag = "AntiAFK",
 })
 VisualSec:AddButton({
     Name = "Rejoin Server",
     Icon = "refresh",
-    Callback = rejoin,
+    Callback = function()
+        TeleportService:Teleport(game.PlaceId, LocalPlayer)
+    end,
 })
 VisualSec:AddButton({
     Name = "Server Hop",
+    Description = "Jumps to a random public server with room",
     Icon = "world",
-    Callback = serverHop,
+    Callback = function()
+        local ok, body = pcall(function()
+            return game:HttpGet(string.format(
+                "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100",
+                game.PlaceId
+            ))
+        end)
+        if not ok or type(body) ~= "string" then
+            notify("Akyris Steal an Egg", "Server list request failed.", "warning", 3)
+            return
+        end
+        local decoded = HttpService:JSONDecode(body)
+        local candidates = {}
+        for _, server in ipairs(decoded.data or {}) do
+            if server.id ~= game.JobId and (server.playing or 0) < (server.maxPlayers or 0) then
+                table.insert(candidates, server.id)
+            end
+        end
+        if #candidates == 0 then
+            notify("Akyris Steal an Egg", "No other servers available.", "warning", 3)
+            return
+        end
+        local target = candidates[math.random(1, #candidates)]
+        notify("Akyris Steal an Egg", "Hopping servers...", "info", 3)
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, target, LocalPlayer)
+    end,
 })
 VisualSec:AddButton({
     Name = "Copy Job ID",
     Icon = "copy",
-    Callback = copyJobId,
+    Callback = function()
+        if copyText(game.JobId) then
+            notify("Akyris Steal an Egg", "Job ID copied.", "success", 2)
+        else
+            notify("Akyris Steal an Egg", game.JobId, "info", 6)
+        end
+    end,
 })
 
 --------------------------------------------------------------------------------
--- SYSTEM TABS
+-- SETTINGS + CHANGELOG
 --------------------------------------------------------------------------------
 
-Window:AddCategory("System")
 Window:AddSettingsTab("Settings")
 Window:AddChangelogTab({
     {
-        Version = "v1.0",
-        Date = "Release",
-        Badge = "LATEST",
+        Version = "2.0",
+        Date = "2026-12-31",
+        Badge = "Latest",
         Notes = {
-            "Auto Steal loop: scan → travel → grab → carry → deposit",
-            "Walk and teleport travel modes with configurable range and delay",
-            "Auto Hatch, Auto Sell and Auto Claim prompt tasks",
-            "Egg radar with live target list and one-click teleport",
-            "Egg ESP billboards and highlights with colour, style and distance options",
-            "Player ESP, WalkSpeed, JumpPower, Infinite Jump and Noclip",
-            "Anti-AFK, Fullbright, No Fog, Rejoin, Server Hop and Job ID copy",
-            "Akyris theme presets, JSON config manager and keybind HUD",
-            "Akyris UI v" .. AkyrisVersion .. " loaded from " .. UI_LIBRARY.Url,
+            "Rebuilt around the real Steal An Egg loop: treadmill, biome speed gates, carry, pen, hatch",
+            "Game bridge resolves EggWorld/Homestead/Treadmill endpoints across place versions",
+            "Auto Plant, Auto Hatch, Auto Equip Best, Auto Base and Treadmill upgrades",
+            "Egg radar with biome, rarity and distance plus egg, guard and player ESP",
+            "Bridge report copies every resolved endpoint for after-update debugging",
+        },
+    },
+    {
+        Version = "1.0",
+        Date = "2026-12-30",
+        Notes = {
+            "Initial Akyris Hub release with prompt-driven stealing and egg ESP",
         },
     },
 })
 
 Window:LoadAutoConfig()
 
--- Config values load silently, so re-apply the features that are not driven by a loop.
-if getBool("Fullbright", false) then
-    setFullbright(true)
-end
-if getBool("NoFog", false) then
-    setNoFog(true)
-end
-if getBool("AutoSteal", false) then
-    startAutoSteal()
+--------------------------------------------------------------------------------
+-- RADAR LIST
+--------------------------------------------------------------------------------
+
+function refreshEggList()
+    local eggs = refreshEggs(true)
+    local options = {}
+    EggIndex = {}
+
+    for index, egg in ipairs(eggs) do
+        local label = string.format("%s · %s · %s",
+            eggDisplayName(egg),
+            tostring(egg.area or "field"),
+            formatDistance(eggDistance(egg)))
+        if EggIndex[label] then
+            label = label .. " #" .. tostring(index)
+        end
+        EggIndex[label] = egg
+        table.insert(options, label)
+    end
+
+    if #options == 0 then
+        options = { "None" }
+    end
+    table.sort(options)
+
+    if UiRefs.EggDropdown then
+        pcall(function()
+            UiRefs.EggDropdown:Refresh(options, true)
+        end)
+    end
+    if UiRefs.EggCountLabel then
+        pcall(function()
+            UiRefs.EggCountLabel:Set(string.format("%d eggs in field · %s",
+                #eggs, tostring(bestBiome() or "no biome")))
+        end)
+    end
 end
 
 --------------------------------------------------------------------------------
 -- LOOPS
 --------------------------------------------------------------------------------
 
-local function stealLoop()
-    while Session.Alive do
-        if State.Running then
-            local ok, err = pcall(stealStep)
-            if not ok then
-                setStatus("Error: " .. tostring(err), "ERROR")
-                task.wait(1)
-            end
-        else
-            task.wait(0.2)
-        end
+local function applyMovement()
+    local humanoid = getHumanoid()
+    if not humanoid then
+        return
+    end
+    if getBool("SpeedEnabled", false) then
+        humanoid.WalkSpeed = getNumber("WalkSpeed", 60)
+    else
+        humanoid.WalkSpeed = 16
+    end
+    if getBool("JumpEnabled", false) then
+        humanoid.UseJumpPower = true
+        humanoid.JumpPower = getNumber("JumpPower", 120)
     end
 end
 
-local function maintenanceLoop()
-    while Session.Alive do
+local function movementLoop()
+    while State.Alive do
         pcall(applyMovement)
-        task.wait(0.2)
+        task.wait(0.35)
+    end
+end
+
+local function treadmillLoop()
+    while State.Alive do
+        pcall(treadmillTick)
+        task.wait(0.8)
+    end
+end
+
+local function upgradeLoop()
+    while State.Alive do
+        pcall(upgradeTick)
+        task.wait(2.5)
     end
 end
 
 local function statsLoop()
-    while Session.Alive do
-        local ok = pcall(function()
-            refreshEggCache(false)
-            if UiRefs.EggCountCard then
-                UiRefs.EggCountCard:Set(tostring(#State.Eggs), State.Carried and "CARRY" or "LIVE")
+    while State.Alive do
+        pcall(function()
+            if UiRefs.StatusCard then
+                UiRefs.StatusCard:Set(State.Status, formatDuration(os.clock() - State.StartedAt))
             end
-            if UiRefs.StealCard then
-                UiRefs.StealCard:Set(tostring(State.Steals), "+" .. tostring(State.Grabs))
+            if UiRefs.SpeedCard then
+                UiRefs.SpeedCard:Set(formatMoney(speedValue()), "STAT")
             end
-            if UiRefs.RuntimeCard then
-                UiRefs.RuntimeCard:Set(formatDuration(os.clock() - State.StartedAt), State.Running and "RUN" or "IDLE")
+            if UiRefs.EggCard then
+                UiRefs.EggCard:Set(tostring(#State.Eggs), "LIVE")
+            end
+            if UiRefs.StolenCard then
+                UiRefs.StolenCard:Set(tostring(State.Stolen), "+" .. tostring(State.Stolen))
+            end
+            if UiRefs.PlacedCard then
+                UiRefs.PlacedCard:Set(tostring(State.Placed), "+" .. tostring(State.Placed))
+            end
+            if UiRefs.HatchedCard then
+                UiRefs.HatchedCard:Set(tostring(State.Hatched), "+" .. tostring(State.Hatched))
+            end
+            local save = saveData()
+            if UiRefs.MoneyCard and save then
+                UiRefs.MoneyCard:Set(formatMoney(save.Money), "SAVE")
             end
             if UiRefs.GoalBar then
-                UiRefs.GoalBar:Set(State.Steals, getNumber("SessionGoal", 50))
+                UiRefs.GoalBar:Set(State.Stolen, getNumber("SessionGoal", 50))
             end
         end)
-        if not ok then
-            -- keep the loop alive if a UI call fails mid-rebuild
-        end
         task.wait(1)
     end
 end
 
-local function espLoop()
-    while Session.Alive do
-        pcall(refreshEggEsp)
-        pcall(refreshPlayerEsp)
-        task.wait(0.35)
+local function maintenanceLoop()
+    while State.Alive do
+        pcall(function()
+            refreshEggs(false)
+            refreshEggList()
+        end)
+        task.wait(4)
     end
 end
+
+RunService.Stepped:Connect(function()
+    if State.Alive then
+        pcall(applyNoclip)
+    end
+end)
 
 UserInputService.JumpRequest:Connect(function()
     if not getBool("InfJump", false) then
@@ -1795,19 +2356,17 @@ LocalPlayer.Idled:Connect(function()
     end)
 end)
 
-RunService.Stepped:Connect(function()
-    if Session.Alive then
-        pcall(applyNoclip)
-    end
-end)
-
 genv.__AKYRIS_STEAL_AN_EGG = {
-    Stop = function()
-        Session.Alive = false
-        State.Running = false
-        clearRegistry(Esp.EggObjects)
-        clearRegistry(Esp.PlayerObjects)
+    Start = startFarm,
+    Stop = stopFarm,
+    Destroy = function()
+        State.Alive = false
+        Farm.Enabled = false
+        clearRegistry(Esp.Eggs)
+        clearRegistry(Esp.Guards)
+        clearRegistry(Esp.Players)
         setFullbright(false)
+        setNoFog(false)
         if UiRefs.Window then
             pcall(function()
                 UiRefs.Window:Destroy()
@@ -1815,20 +2374,32 @@ genv.__AKYRIS_STEAL_AN_EGG = {
         end
     end,
     State = State,
-    Flags = Flags,
+    Bridge = Bridge,
+    Refresh = function()
+        refreshEggs(true)
+        refreshEggList()
+    end,
 }
 
-task.spawn(stealLoop)
-task.spawn(maintenanceLoop)
-task.spawn(statsLoop)
+task.spawn(farmLoop)
 task.spawn(espLoop)
+task.spawn(movementLoop)
+task.spawn(treadmillLoop)
+task.spawn(upgradeLoop)
+task.spawn(statsLoop)
+task.spawn(maintenanceLoop)
 
-refreshEggCache(true)
+refreshEggs(true)
 refreshEggList()
 
 Window:Notify({
     Title = "Akyris Steal an Egg",
-    Content = "Akyris UI v" .. AkyrisVersion .. " loaded. Press <b>RightShift</b> to toggle, <b>Ctrl+K</b> to search.",
-    Type = "success",
-    Duration = 4,
+    Content = string.format(
+        "Akyris UI v%s ready · %s · press <b>RightShift</b> to toggle, <b>Ctrl+K</b> to search.",
+        AkyrisVersion,
+        isTargetGame and "Steal An Egg detected" or "game not recognised"
+    ),
+    Type = isTargetGame and "success" or "warning",
+    Duration = 5,
 })
+
