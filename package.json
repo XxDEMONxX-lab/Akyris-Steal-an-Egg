@@ -1,6 +1,6 @@
 {
   "name": "volt-x-auth-system",
-  "version": "2.0.0",
+  "version": "2.5.0",
   "description": "Volt X — Advanced Lua Script Licensing, HWID Binding, and Encrypted Loader Auth Platform",
   "main": "server.js",
   "type": "commonjs",

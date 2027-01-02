@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: volt-x-auth-system
+    runtime: node
+    plan: starter
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: VOLTX_STORAGE
+        value: sqlite
+      - key: VOLTX_DATA_DIR
+        value: /var/data
+      - key: VOLTX_MASTER_KEY
+        generateValue: true
+    disk:
+      name: voltx-data
+      mountPath: /var/data
+      sizeGB: 1

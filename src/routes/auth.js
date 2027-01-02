@@ -1,15 +1,24 @@
 'use strict';
 
 const express = require('express');
-const { randomId, hashPassword, verifyPassword } = require('../crypto');
+const { randomId, sha256, hashPassword, verifyPassword } = require('../crypto');
 const { getClientIp, createRateLimiter, createAuthMiddleware, parseCookies } = require('../middleware');
+const {
+  generateTotpSecret,
+  verifyTotp,
+  buildOtpAuthUri,
+  generateRecoveryCodes,
+} = require('../totp');
 
 function sanitizeAdmin(admin) {
   return {
     id: admin.id,
     name: admin.name,
     email: admin.email,
-    role: admin.role,
+    role: admin.role || 'owner',
+    credits: admin.role === 'reseller' ? Number(admin.credits ?? 0) : null,
+    allowedProjectIds: Array.isArray(admin.allowedProjectIds) ? admin.allowedProjectIds : [],
+    totpEnabled: Boolean(admin.totpEnabled),
     createdAt: admin.createdAt,
     lastLoginAt: admin.lastLoginAt,
   };
@@ -37,7 +46,7 @@ function clearSessionCookie(res, config) {
 function createAuthRouter(store, config) {
   const router = express.Router();
   const requireAdmin = createAuthMiddleware(store, config);
-  const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 30, keyPrefix: 'admin_auth' });
+  const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 35, keyPrefix: 'admin_auth' });
 
   router.get('/status', (req, res) => {
     const cookies = parseCookies(req.headers.cookie);
@@ -49,6 +58,7 @@ function createAuthRouter(store, config) {
       authenticated: Boolean(found),
       admin: found ? sanitizeAdmin(found.admin) : null,
       siteName: store.data.settings.siteName,
+      storageMode: store.storageMode,
     });
   });
 
@@ -83,7 +93,12 @@ function createAuthRouter(store, config) {
       name: name || 'Owner',
       email,
       role: 'owner',
+      credits: null,
+      allowedProjectIds: [],
       passwordHash: hashPassword(password),
+      totpEnabled: false,
+      totpSecret: null,
+      recoveryCodeHashes: [],
       createdAt: new Date().toISOString(),
       lastLoginAt: new Date().toISOString(),
     };
@@ -119,6 +134,7 @@ function createAuthRouter(store, config) {
   router.post('/login', authLimiter, (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
+    const totpCode = String(req.body?.totpCode || '').trim();
     const ip = getClientIp(req);
 
     if (!email || !password) {
@@ -144,6 +160,55 @@ function createAuthRouter(store, config) {
       });
     }
 
+    // 2FA TOTP verification if enabled
+    if (admin.totpEnabled && admin.totpSecret) {
+      if (!totpCode) {
+        return res.status(401).json({
+          ok: false,
+          totpRequired: true,
+          error: 'TOTP_REQUIRED',
+          message: 'Enter the 6-digit authenticator code (or a recovery code).',
+        });
+      }
+
+      const validTotp = verifyTotp(admin.totpSecret, totpCode, { window: 1 });
+      let usedRecovery = false;
+      if (!validTotp) {
+        const normalizedRecovery = totpCode.toUpperCase().trim();
+        const hash = sha256(normalizedRecovery);
+        const hashes = Array.isArray(admin.recoveryCodeHashes) ? admin.recoveryCodeHashes : [];
+        const idx = hashes.indexOf(hash);
+        if (idx !== -1) {
+          hashes.splice(idx, 1);
+          admin.recoveryCodeHashes = hashes;
+          usedRecovery = true;
+        }
+      }
+
+      if (!validTotp && !usedRecovery) {
+        store.addLog({
+          type: 'admin_login',
+          status: 'warn',
+          ip,
+          message: `Invalid 2FA code supplied for ${email}.`,
+        });
+        return res.status(401).json({
+          ok: false,
+          totpRequired: true,
+          error: 'INVALID_TOTP',
+          message: 'Invalid authenticator or recovery code.',
+        });
+      }
+      if (usedRecovery) {
+        store.addLog({
+          type: 'admin_login',
+          status: 'warn',
+          ip,
+          message: `Recovery code used for 2FA sign-in (${email}).`,
+        });
+      }
+    }
+
     admin.lastLoginAt = new Date().toISOString();
     const { token, expiresAt } = store.createSession(admin.id, {
       ip,
@@ -154,7 +219,7 @@ function createAuthRouter(store, config) {
       type: 'admin_login',
       status: 'success',
       ip,
-      message: `Console sign-in successful (${email}).`,
+      message: `Console sign-in successful (${email}, role: ${admin.role || 'owner'}).`,
     });
     store.scheduleSave();
 
@@ -210,8 +275,9 @@ function createAuthRouter(store, config) {
     }
 
     req.admin.passwordHash = hashPassword(newPassword);
-    // Invalidate other sessions for safety
-    store.data.sessions = store.data.sessions.filter((s) => s.id === req.adminSession.id);
+    store.data.sessions = store.data.sessions.filter(
+      (s) => s.adminId !== req.admin.id || s.id === req.adminSession.id,
+    );
     store.addLog({
       type: 'admin_login',
       status: 'info',
@@ -221,6 +287,62 @@ function createAuthRouter(store, config) {
     store.saveNow();
 
     res.json({ ok: true, message: 'Password updated successfully.' });
+  });
+
+  // ---- TOTP 2FA Management ----
+  router.post('/2fa/setup', requireAdmin, (req, res) => {
+    const secret = generateTotpSecret(20);
+    req.admin.pendingTotpSecret = secret;
+    store.saveNow();
+    const otpauthUri = buildOtpAuthUri({
+      secret,
+      accountName: req.admin.email,
+      issuer: store.data.settings.siteName || 'Volt X',
+    });
+    res.json({ ok: true, secret, otpauthUri });
+  });
+
+  router.post('/2fa/enable', requireAdmin, (req, res) => {
+    const code = String(req.body?.code || '').trim();
+    const secret = req.admin.pendingTotpSecret;
+    if (!secret) {
+      return res.status(400).json({ ok: false, error: 'NO_PENDING_2FA', message: 'Start 2FA setup first.' });
+    }
+    if (!verifyTotp(secret, code, { window: 1 })) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE', message: 'Invalid 6-digit verification code.' });
+    }
+    const recoveryCodes = generateRecoveryCodes(8);
+    req.admin.totpSecret = secret;
+    req.admin.totpEnabled = true;
+    req.admin.pendingTotpSecret = null;
+    req.admin.recoveryCodeHashes = recoveryCodes.map((c) => sha256(c));
+    store.addLog({
+      type: 'admin_login',
+      status: 'success',
+      ip: getClientIp(req),
+      message: `Enabled TOTP 2FA for ${req.admin.email}.`,
+    });
+    store.saveNow();
+    res.json({ ok: true, recoveryCodes, admin: sanitizeAdmin(req.admin) });
+  });
+
+  router.post('/2fa/disable', requireAdmin, (req, res) => {
+    const password = String(req.body?.password || '');
+    if (!verifyPassword(password, req.admin.passwordHash)) {
+      return res.status(400).json({ ok: false, error: 'WRONG_PASSWORD', message: 'Confirm your password to disable 2FA.' });
+    }
+    req.admin.totpEnabled = false;
+    req.admin.totpSecret = null;
+    req.admin.pendingTotpSecret = null;
+    req.admin.recoveryCodeHashes = [];
+    store.addLog({
+      type: 'admin_login',
+      status: 'warn',
+      ip: getClientIp(req),
+      message: `Disabled TOTP 2FA for ${req.admin.email}.`,
+    });
+    store.saveNow();
+    res.json({ ok: true, admin: sanitizeAdmin(req.admin) });
   });
 
   return router;

@@ -51,7 +51,9 @@ function createConfig() {
     isProduction: process.env.NODE_ENV === 'production',
     publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, ''),
     dataDir,
+    storageMode: (process.env.VOLTX_STORAGE || 'json').trim().toLowerCase(),
     storeFile: path.join(dataDir, 'voltx.json'),
+    sqliteFile: path.join(dataDir, 'voltx.db'),
     masterKey: loadOrCreateMasterKey(dataDir),
     adminEmail: (process.env.VOLTX_ADMIN_EMAIL || '').trim().toLowerCase(),
     adminPassword: process.env.VOLTX_ADMIN_PASSWORD || '',
@@ -61,7 +63,7 @@ function createConfig() {
     corsOrigin: process.env.CORS_ORIGIN || '*',
     trustProxy: process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1',
     sessionCookieName: 'voltx_session',
-    version: '2.0.0',
+    version: '2.5.0',
   };
 }
 

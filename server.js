@@ -10,6 +10,7 @@ const { VoltStore } = require('./src/store');
 const { createAuthRouter } = require('./src/routes/auth');
 const { createV1Router } = require('./src/routes/v1');
 const { createAdminRouter } = require('./src/routes/admin');
+const { createCheckpointsRouter } = require('./src/routes/checkpoints');
 
 function createApp(customConfig = null) {
   const config = customConfig || createConfig();
@@ -46,11 +47,12 @@ function createApp(customConfig = null) {
     }),
   );
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
   // API routes
   app.use('/api/auth', createAuthRouter(store, config));
+  app.use('/api/v1/checkpoints', createCheckpointsRouter(store));
   app.use('/api/v1', createV1Router(store, config));
   app.use('/api/admin', createAdminRouter(store, config));
 
@@ -71,6 +73,9 @@ function createApp(customConfig = null) {
   // Clean route aliases
   app.get('/dashboard', (req, res) => {
     res.sendFile(path.join(publicDir, 'dashboard.html'));
+  });
+  app.get('/getkey', (req, res) => {
+    res.sendFile(path.join(publicDir, 'getkey.html'));
   });
   app.get('/console', (req, res) => {
     res.redirect(302, '/dashboard');

@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const {
   randomId,
   randomToken,
@@ -11,13 +12,16 @@ const {
   encryptPayload,
   slugify,
 } = require('./crypto');
+const { SqliteSnapshotAdapter } = require('./sqliteStore');
 
 const MAX_LOGS = 5000;
+const MAX_TRACES = 2500;
+const MAX_ORDERS = 1000;
 
 function createEmptyState() {
   return {
     meta: {
-      schemaVersion: 2,
+      schemaVersion: 3,
       createdAt: new Date().toISOString(),
     },
     settings: {
@@ -27,12 +31,15 @@ function createEmptyState() {
       globalAnnouncement: '',
       defaultKeyPrefix: 'VOLTX',
       webhookUrl: '',
+      autoBlacklistOnTamper: false,
+      storeWebhookSecret: `whs_${randomToken(24)}`,
       webhookEvents: {
         authFail: true,
         hwidMismatch: true,
         tamperAlert: true,
         blacklistHit: true,
         keyCreated: false,
+        storeOrder: true,
       },
     },
     admins: [],
@@ -40,18 +47,31 @@ function createEmptyState() {
     projects: [],
     keys: [],
     scripts: [],
+    variables: [],
+    traces: [],
+    storeOrders: [],
     blacklist: [],
     logs: [],
   };
 }
 
-class VoltStore {
+class VoltStore extends EventEmitter {
   constructor(config) {
+    super();
+    this.setMaxListeners(100);
     this.config = config;
     this.filePath = config.storeFile;
+    this.storageMode = config.storageMode === 'sqlite' ? 'sqlite' : 'json';
+    this.sqlite = null;
+    if (this.storageMode === 'sqlite') {
+      this.sqlite = new SqliteSnapshotAdapter(config.sqliteFile);
+    }
+
     this.data = this._load();
     this.nonces = new Map(); // nonce -> { appId, createdAt, expiresAt }
-    this.execSessions = new Map(); // sessionTokenHash -> { keyId, projectId, hwid, ip, createdAt, expiresAt, lastHeartbeatAt }
+    this.execSessions = new Map(); // sessionTokenHash -> { keyId, keyPreview, projectId, hwid, ip, createdAt, expiresAt, lastHeartbeatAt }
+    this.checkpointSessions = new Map(); // cpToken -> { projectId, stepIndex, totalSteps, stepReadyAt, createdAt, expiresAt, ip, completed, issuedKey }
+
     this._saveTimer = null;
     this._writing = false;
     this._pendingWrite = false;
@@ -60,31 +80,54 @@ class VoltStore {
     if (this._cleanupInterval.unref) this._cleanupInterval.unref();
   }
 
+  _normalizeState(parsed) {
+    const base = createEmptyState();
+    const mergedSettings = {
+      ...base.settings,
+      ...(parsed.settings || {}),
+      webhookEvents: {
+        ...base.settings.webhookEvents,
+        ...((parsed.settings && parsed.settings.webhookEvents) || {}),
+      },
+    };
+    if (!mergedSettings.storeWebhookSecret) {
+      mergedSettings.storeWebhookSecret = `whs_${randomToken(24)}`;
+    }
+    return {
+      ...base,
+      ...parsed,
+      settings: mergedSettings,
+      admins: Array.isArray(parsed.admins) ? parsed.admins : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+      keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+      scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
+      variables: Array.isArray(parsed.variables) ? parsed.variables : [],
+      traces: Array.isArray(parsed.traces) ? parsed.traces : [],
+      storeOrders: Array.isArray(parsed.storeOrders) ? parsed.storeOrders : [],
+      blacklist: Array.isArray(parsed.blacklist) ? parsed.blacklist : [],
+      logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+    };
+  }
+
   _load() {
+    if (this.sqlite) {
+      try {
+        const loaded = this.sqlite.read();
+        if (loaded) return this._normalizeState(loaded);
+      } catch (err) {
+        console.error('[VoltX Store] Failed to read SQLite state:', err.message);
+      }
+      const fresh = createEmptyState();
+      this.sqlite.write(fresh);
+      return fresh;
+    }
+
     try {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf8');
         const parsed = JSON.parse(raw);
-        const base = createEmptyState();
-        return {
-          ...base,
-          ...parsed,
-          settings: {
-            ...base.settings,
-            ...(parsed.settings || {}),
-            webhookEvents: {
-              ...base.settings.webhookEvents,
-              ...((parsed.settings && parsed.settings.webhookEvents) || {}),
-            },
-          },
-          admins: Array.isArray(parsed.admins) ? parsed.admins : [],
-          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-          projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-          keys: Array.isArray(parsed.keys) ? parsed.keys : [],
-          scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
-          blacklist: Array.isArray(parsed.blacklist) ? parsed.blacklist : [],
-          logs: Array.isArray(parsed.logs) ? parsed.logs : [],
-        };
+        return this._normalizeState(parsed);
       }
     } catch (err) {
       console.error('[VoltX Store] Failed to read store file, creating backup:', err.message);
@@ -102,6 +145,10 @@ class VoltStore {
   }
 
   _writeSync(snapshot) {
+    if (this.sqlite) {
+      this.sqlite.write(snapshot);
+      return;
+    }
     const dir = path.dirname(this.filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -143,6 +190,20 @@ class VoltStore {
     }
   }
 
+  exportSnapshot() {
+    return JSON.parse(JSON.stringify(this.data));
+  }
+
+  restoreSnapshot(snapshot) {
+    const normalized = this._normalizeState(snapshot);
+    this.data = normalized;
+    this.saveNow();
+    if (this.sqlite) {
+      this.sqlite.createSnapshot(this.data, 'restore');
+    }
+    this.emit('restore', { at: new Date().toISOString() });
+  }
+
   _seedEnvAdminIfNeeded() {
     if (this.data.admins.length > 0) return;
     if (this.config.adminEmail && this.config.adminPassword) {
@@ -151,7 +212,12 @@ class VoltStore {
         name: this.config.adminName || 'Owner',
         email: this.config.adminEmail,
         role: 'owner',
+        credits: null,
+        allowedProjectIds: [],
         passwordHash: hashPassword(this.config.adminPassword),
+        totpEnabled: false,
+        totpSecret: null,
+        recoveryCodeHashes: [],
         createdAt: new Date().toISOString(),
         lastLoginAt: null,
       });
@@ -165,8 +231,18 @@ class VoltStore {
     for (const [nonce, info] of this.nonces.entries()) {
       if (info.expiresAt <= now) this.nonces.delete(nonce);
     }
+    let removedSessions = false;
     for (const [hash, sess] of this.execSessions.entries()) {
-      if (sess.expiresAt <= now) this.execSessions.delete(hash);
+      if (sess.expiresAt <= now) {
+        this.execSessions.delete(hash);
+        removedSessions = true;
+      }
+    }
+    if (removedSessions) {
+      this.emit('sessions', { count: this.execSessions.size });
+    }
+    for (const [cpToken, cp] of this.checkpointSessions.entries()) {
+      if (cp.expiresAt <= now) this.checkpointSessions.delete(cpToken);
     }
     const before = this.data.sessions.length;
     this.data.sessions = this.data.sessions.filter((s) => new Date(s.expiresAt).getTime() > now);
@@ -182,9 +258,13 @@ class VoltStore {
       this._saveTimer = null;
     }
     this.saveNow();
+    if (this.sqlite) {
+      this.sqlite.close();
+      this.sqlite = null;
+    }
   }
 
-  // ---- Logging ----
+  // ---- Logging & Real-Time SSE Events ----
   addLog({
     type,
     status = 'info',
@@ -210,6 +290,43 @@ class VoltStore {
     this.data.logs.unshift(entry);
     if (this.data.logs.length > MAX_LOGS) {
       this.data.logs.length = MAX_LOGS;
+    }
+    this.scheduleSave();
+    const project = projectId ? this.data.projects.find((p) => p.id === projectId) : null;
+    this.emit('log', { ...entry, projectName: project?.name || 'System' });
+    return entry;
+  }
+
+  // ---- Anti-Leak Trace Registry ----
+  recordTrace({ traceId, projectId, scriptId, keyId, keyPreview, hwid, ip }) {
+    const record = {
+      traceId,
+      projectId,
+      scriptId,
+      keyId: keyId || null,
+      keyPreview: keyPreview || 'KEYLESS',
+      hwid: hwid || null,
+      ip: ip || null,
+      createdAt: new Date().toISOString(),
+    };
+    this.data.traces.unshift(record);
+    if (this.data.traces.length > MAX_TRACES) {
+      this.data.traces.length = MAX_TRACES;
+    }
+    this.scheduleSave();
+    return record;
+  }
+
+  // ---- Storefront Orders ----
+  recordOrder(order) {
+    const entry = {
+      id: randomId('ord', 8),
+      createdAt: new Date().toISOString(),
+      ...order,
+    };
+    this.data.storeOrders.unshift(entry);
+    if (this.data.storeOrders.length > MAX_ORDERS) {
+      this.data.storeOrders.length = MAX_ORDERS;
     }
     this.scheduleSave();
     return entry;
@@ -238,13 +355,15 @@ class VoltStore {
     return { ok: true };
   }
 
-  // ---- Execution Sessions (Lua runtime heartbeat / loader exchange) ----
-  createExecutionSession({ keyId, projectId, hwid, ip, ttlMs = 60 * 60 * 1000 }) {
+  // ---- Execution Sessions (Lua runtime heartbeat / live session manager) ----
+  createExecutionSession({ keyId, keyPreview = null, projectId, hwid, ip, ttlMs = 60 * 60 * 1000 }) {
     const rawToken = `vx_${randomToken(32)}`;
     const hash = sha256(rawToken);
     const now = Date.now();
     this.execSessions.set(hash, {
+      id: `es_${hash.slice(0, 12)}`,
       keyId,
+      keyPreview: keyPreview || 'KEYLESS',
       projectId,
       hwid: hwid || null,
       ip: ip || null,
@@ -252,6 +371,7 @@ class VoltStore {
       lastHeartbeatAt: now,
       expiresAt: now + ttlMs,
     });
+    this.emit('sessions', { count: this.execSessions.size });
     return {
       sessionToken: rawToken,
       expiresAt: new Date(now + ttlMs).toISOString(),
@@ -265,6 +385,7 @@ class VoltStore {
     if (!sess) return null;
     if (sess.expiresAt <= Date.now()) {
       this.execSessions.delete(hash);
+      this.emit('sessions', { count: this.execSessions.size });
       return null;
     }
     return { hash, ...sess };
@@ -277,7 +398,40 @@ class VoltStore {
     }
   }
 
-  // ---- Admin Helpers ----
+  listExecutionSessions() {
+    this.pruneEphemeral();
+    const projectMap = new Map(this.data.projects.map((p) => [p.id, p]));
+    const items = [];
+    for (const [hash, s] of this.execSessions.entries()) {
+      items.push({
+        id: s.id || `es_${hash.slice(0, 12)}`,
+        projectId: s.projectId,
+        projectName: projectMap.get(s.projectId)?.name || 'Unknown',
+        keyId: s.keyId,
+        keyPreview: s.keyPreview || 'KEYLESS',
+        hwid: s.hwid || '—',
+        ip: s.ip || '—',
+        createdAt: new Date(s.createdAt).toISOString(),
+        lastHeartbeatAt: new Date(s.lastHeartbeatAt).toISOString(),
+        expiresAt: new Date(s.expiresAt).toISOString(),
+      });
+    }
+    return items.sort((a, b) => new Date(b.lastHeartbeatAt) - new Date(a.lastHeartbeatAt));
+  }
+
+  killExecutionSessionById(sessionId) {
+    for (const [hash, s] of this.execSessions.entries()) {
+      const id = s.id || `es_${hash.slice(0, 12)}`;
+      if (id === sessionId) {
+        this.execSessions.delete(hash);
+        this.emit('sessions', { count: this.execSessions.size });
+        return s;
+      }
+    }
+    return null;
+  }
+
+  // ---- Admin Sessions ----
   createSession(adminId, { ip, userAgent } = {}) {
     const token = randomToken(36);
     const tokenHash = sha256(token);
@@ -319,7 +473,7 @@ class VoltStore {
     this.scheduleSave();
   }
 
-  // ---- Sample Data Seeder (safe, explicit) ----
+  // ---- Sample Data Seeder ----
   seedSampleData() {
     if (this.data.projects.length > 0) {
       return { seeded: false, message: 'Sample data skipped because projects already exist.' };
@@ -341,8 +495,16 @@ class VoltStore {
       allowKeyless: false,
       hwidResetCooldownHours: 24,
       maxExecutionsPerHour: 120,
-      scriptVersion: '2.4.1',
-      announcement: 'v2.4.1 live — improved anti-replay handshake & faster script bootstrap.',
+      scriptVersion: '2.5.0',
+      announcement: 'v2.5.0 live — anti-leak watermarking, remote vars, and live session kill.',
+      checkpoints: {
+        enabled: true,
+        steps: 2,
+        minSecondsPerStep: 5,
+        keyDurationHours: 24,
+        keyTier: 'trial',
+        externalUrls: [],
+      },
       createdAt: new Date(now - 14 * dayMs).toISOString(),
       updatedAt: new Date(now - dayMs).toISOString(),
     };
@@ -362,6 +524,14 @@ class VoltStore {
       maxExecutionsPerHour: 60,
       scriptVersion: '1.1.0',
       announcement: 'HMAC-SHA256 request signing enforced on Blade Suite.',
+      checkpoints: {
+        enabled: false,
+        steps: 2,
+        minSecondsPerStep: 10,
+        keyDurationHours: 12,
+        keyTier: 'trial',
+        externalUrls: [],
+      },
       createdAt: new Date(now - 9 * dayMs).toISOString(),
       updatedAt: new Date(now - 2 * dayMs).toISOString(),
     };
@@ -369,13 +539,13 @@ class VoltStore {
     this.data.projects.push(projectA, projectB);
 
     const samplePayload = [
-      '-- Volt Hub Core v2.4.1 (Protected Payload)',
+      '-- Volt Hub Core v2.5.0 (Protected Payload)',
       'local ENV = _G.__VOLTX_SESSION or {}',
       'print(string.format("[Volt X] Authenticated (%s) | Tier: %s", tostring(ENV.project or "Volt Hub Core"), tostring(ENV.tier or "standard")))',
       '',
       'return {',
       '    status = "loaded",',
-      '    version = "2.4.1",',
+      '    version = "2.5.0",',
       '    timestamp = os.time(),',
       '}',
     ].join('\n');
@@ -384,13 +554,19 @@ class VoltStore {
       id: randomId('scr', 8),
       projectId: projectA.id,
       name: 'Main Loader Payload',
-      version: '2.4.1',
+      version: '2.5.0',
       description: 'Decrypted & streamed only after valid sessionToken verification.',
       encryptedPayload: encryptPayload(samplePayload, this.config.masterKey),
       sha256Hash: sha256(samplePayload),
       sizeBytes: Buffer.byteLength(samplePayload, 'utf8'),
       loaderToken: `ldr_${randomToken(18)}`,
       isLoaderEnabled: true,
+      protection: {
+        minify: false,
+        encodeStrings: false,
+        watermark: true,
+        antiTamper: true,
+      },
       executionCount: 148,
       createdAt: new Date(now - 12 * dayMs).toISOString(),
       updatedAt: new Date(now - dayMs).toISOString(),
@@ -413,10 +589,40 @@ class VoltStore {
       sizeBytes: Buffer.byteLength(cliPayload, 'utf8'),
       loaderToken: `ldr_${randomToken(18)}`,
       isLoaderEnabled: true,
+      protection: {
+        minify: true,
+        encodeStrings: false,
+        watermark: true,
+        antiTamper: false,
+      },
       executionCount: 41,
       createdAt: new Date(now - 8 * dayMs).toISOString(),
       updatedAt: new Date(now - 2 * dayMs).toISOString(),
     });
+
+    // Sample remote server-side variables
+    this.data.variables.push(
+      {
+        id: randomId('var', 8),
+        projectId: projectA.id,
+        name: 'API_FEATURE_FLAGS',
+        value: JSON.stringify({ autoFarm: true, safeMode: true, maxThreads: 4 }),
+        isSecret: false,
+        encryptedValue: null,
+        createdAt: new Date(now - 5 * dayMs).toISOString(),
+        updatedAt: new Date(now - dayMs).toISOString(),
+      },
+      {
+        id: randomId('var', 8),
+        projectId: projectA.id,
+        name: 'OFFSET_TABLE_SEED',
+        value: null,
+        isSecret: true,
+        encryptedValue: encryptPayload('0xA4F9C2_V250', this.config.masterKey),
+        createdAt: new Date(now - 4 * dayMs).toISOString(),
+        updatedAt: new Date(now - dayMs).toISOString(),
+      },
+    );
 
     const tiers = [
       { tier: 'lifetime', note: 'Founder VIP', status: 'active', expiresAt: null, execs: 84, bound: ['HWID-9F3A-88C1-B02D'] },
@@ -460,7 +666,6 @@ class VoltStore {
       createdAt: new Date(now - 3 * dayMs).toISOString(),
     });
 
-    // Seed 14 days of realistic telemetry logs
     for (let d = 13; d >= 0; d--) {
       const baseTime = now - d * dayMs;
       const okCount = 4 + ((d * 3) % 7);
@@ -499,7 +704,7 @@ class VoltStore {
 
     return {
       seeded: true,
-      message: 'Sample projects, encrypted scripts, license keys, blacklist entry, and telemetry logs loaded.',
+      message: 'Sample projects, scripts, remote variables, license keys, checkpoint config, and logs loaded.',
     };
   }
 }

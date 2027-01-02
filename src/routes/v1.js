@@ -2,10 +2,12 @@
 
 const express = require('express');
 const {
+  randomId,
   sha256,
   hmacSha256,
   safeEqual,
   decryptPayload,
+  generateLicenseKey,
   maskKey,
   canonicalVerifyMessage,
   canonicalResponseMessage,
@@ -13,6 +15,7 @@ const {
 const { getClientIp, createRateLimiter, getBaseUrl } = require('../middleware');
 const { sendDiscordWebhook } = require('../webhook');
 const { generateLuauLoader } = require('../luaGenerator');
+const { createTraceId, protectLuaPayload } = require('../luaProtect');
 
 function checkBlacklist(store, { hwid, ip, label }) {
   const now = Date.now();
@@ -48,9 +51,11 @@ function createV1Router(store, config) {
       ok: true,
       service: 'Volt X Auth System',
       version: config.version,
+      storage: store.storageMode,
       status: store.data.settings.maintenanceMode ? 'maintenance' : 'operational',
       maintenanceMode: Boolean(store.data.settings.maintenanceMode),
       activeProjects,
+      activeSessions: store.execSessions.size,
       serverTime: Math.floor(Date.now() / 1000),
       uptimeSeconds: Math.floor(process.uptime()),
     });
@@ -162,7 +167,6 @@ function createV1Router(store, config) {
       return res.status(403).json({ ok: false, valid: false, status: 'project_disabled', message: 'Project authentication is disabled.' });
     }
 
-    // Blacklist check (HWID / IP)
     const blk = checkBlacklist(store, { hwid, ip });
     if (blk) {
       store.addLog({
@@ -195,7 +199,6 @@ function createV1Router(store, config) {
       });
     }
 
-    // Nonce & timestamp anti-replay check (enforced when project requires signature or nonce provided)
     if (project.requireSignature || nonce) {
       if (!nonce) {
         return res.status(400).json({
@@ -227,7 +230,6 @@ function createV1Router(store, config) {
       }
     }
 
-    // HMAC-SHA256 request signature check
     if (project.requireSignature || clientSignature) {
       const tsNum = Number(timestamp);
       if (!Number.isFinite(tsNum) || Math.abs(serverTime - tsNum) > 180) {
@@ -289,10 +291,10 @@ function createV1Router(store, config) {
       }
     }
 
-    // Keyless mode support
     if (project.allowKeyless && !keyInput) {
       const execSess = store.createExecutionSession({
         keyId: null,
+        keyPreview: 'KEYLESS',
         projectId: project.id,
         hwid: hwid || null,
         ip,
@@ -418,7 +420,6 @@ function createV1Router(store, config) {
       });
     }
 
-    // HWID check & multi-device binding
     if (project.requireHwid) {
       if (!hwid) {
         return res.status(400).json({
@@ -475,7 +476,6 @@ function createV1Router(store, config) {
       keyRecord.boundDevices = [hwid];
     }
 
-    // Success: update telemetry & issue execution session token
     keyRecord.executionCount = (keyRecord.executionCount || 0) + 1;
     keyRecord.lastUsedAt = new Date().toISOString();
     keyRecord.ip = ip;
@@ -483,6 +483,7 @@ function createV1Router(store, config) {
 
     const execSess = store.createExecutionSession({
       keyId: keyRecord.id,
+      keyPreview: maskKey(keyRecord.key),
       projectId: project.id,
       hwid: hwid || null,
       ip,
@@ -537,13 +538,13 @@ function createV1Router(store, config) {
     });
   });
 
-  // Live session heartbeat (revokes client if key gets paused/banned mid-execution)
+  // Live session heartbeat
   router.post('/heartbeat', apiLimiter, (req, res) => {
     const sessionToken = String(req.body?.sessionToken || '').trim();
     const hwid = String(req.body?.hwid || '').trim();
     const sess = store.getExecutionSession(sessionToken);
     if (!sess) {
-      return res.status(401).json({ ok: false, valid: false, status: 'session_expired', message: 'Session expired or invalid.' });
+      return res.status(401).json({ ok: false, valid: false, status: 'session_expired', message: 'Session expired or revoked.' });
     }
     if (sess.hwid && hwid && sess.hwid !== hwid) {
       return res.status(403).json({ ok: false, valid: false, status: 'hwid_mismatch', message: 'Session HWID mismatch.' });
@@ -560,6 +561,88 @@ function createV1Router(store, config) {
     }
     store.touchExecutionSession(sess.hash);
     res.json({ ok: true, valid: true, status: 'active', serverTime: Math.floor(Date.now() / 1000) });
+  });
+
+  // Server-side remote variables (accessible only with an active sessionToken)
+  router.post('/vars', apiLimiter, (req, res) => {
+    const sessionToken = String(req.body?.sessionToken || '').trim();
+    const names = Array.isArray(req.body?.names) ? req.body.names.map((n) => String(n)) : null;
+    const sess = store.getExecutionSession(sessionToken);
+    if (!sess) {
+      return res.status(401).json({ ok: false, error: 'INVALID_SESSION', message: 'Valid sessionToken required.' });
+    }
+
+    const vars = {};
+    for (const v of store.data.variables) {
+      if (v.projectId !== sess.projectId) continue;
+      if (names && !names.includes(v.name)) continue;
+      try {
+        vars[v.name] = v.isSecret && v.encryptedValue
+          ? decryptPayload(v.encryptedValue, config.masterKey)
+          : v.value;
+      } catch {
+        vars[v.name] = null;
+      }
+    }
+    res.json({ ok: true, variables: vars });
+  });
+
+  // Anti-HTTP-spy / tamper alert reporting from protected Lua loaders
+  router.post('/tamper', apiLimiter, (req, res) => {
+    const ip = getClientIp(req);
+    const reason = String(req.body?.reason || 'unknown_tamper').trim().slice(0, 120);
+    const sessionToken = String(req.body?.sessionToken || '').trim();
+    const appId = String(req.body?.appId || req.headers['x-voltx-app'] || '').trim();
+    const hwid = String(req.body?.hwid || '').trim().slice(0, 128);
+    const sess = sessionToken ? store.getExecutionSession(sessionToken) : null;
+    const project = sess
+      ? store.data.projects.find((p) => p.id === sess.projectId)
+      : store.data.projects.find((p) => p.appId === appId);
+
+    const targetHwid = hwid || sess?.hwid || null;
+    store.addLog({
+      type: 'tamper_alert',
+      status: 'error',
+      projectId: project?.id || null,
+      keyPreview: sess?.keyPreview || null,
+      hwid: targetHwid,
+      ip,
+      message: `Client anti-tamper triggered: ${reason}.`,
+    });
+
+    if (store.data.settings.autoBlacklistOnTamper && targetHwid) {
+      const exists = store.data.blacklist.some((b) => b.type === 'hwid' && b.value === targetHwid);
+      if (!exists) {
+        store.data.blacklist.unshift({
+          id: randomId('blk', 8),
+          type: 'hwid',
+          value: targetHwid,
+          reason: `Auto-banned by anti-tamper (${reason})`,
+          expiresAt: null,
+          createdBy: 'Anti-Tamper',
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    if (store.data.settings.webhookEvents.tamperAlert) {
+      sendDiscordWebhook(store, {
+        title: 'Client Anti-Tamper Alert',
+        description: `Detected tampering attempt: \`${reason}\``,
+        status: 'error',
+        fields: [
+          { name: 'Project', value: project?.name || 'Unknown', inline: true },
+          { name: 'HWID', value: targetHwid || 'Unknown', inline: true },
+          { name: 'IP', value: ip, inline: true },
+        ],
+      }).catch(() => {});
+    }
+
+    if (sess) {
+      store.killExecutionSessionById(sess.id);
+    }
+
+    res.json({ ok: true, recorded: true });
   });
 
   // Self-service HWID reset respecting project cooldown
@@ -613,6 +696,89 @@ function createV1Router(store, config) {
     });
   });
 
+  // Storefront webhook listener (Sellix / Sellpass / Payhip / Stripe / Generic)
+  router.post('/webhooks/store/:secret', apiLimiter, (req, res) => {
+    const providedSecret = String(req.params.secret || '');
+    const expectedSecret = store.data.settings.storeWebhookSecret || '';
+    if (!expectedSecret || !safeEqual(providedSecret, expectedSecret)) {
+      return res.status(401).json({ ok: false, error: 'INVALID_WEBHOOK_SECRET', message: 'Invalid storefront webhook secret.' });
+    }
+
+    const body = req.body || {};
+    const projectId = String(body.projectId || req.query.projectId || '').trim();
+    const project = store.data.projects.find((p) => p.id === projectId || p.slug === projectId) || store.data.projects[0];
+    if (!project) {
+      return res.status(400).json({ ok: false, error: 'NO_PROJECT', message: 'No active project available to mint key.' });
+    }
+
+    const provider = String(body.provider || body.event || 'generic').slice(0, 40);
+    const buyer = String(body.email || body.customer_email || body.buyer || body.data?.customer_email || 'Store Buyer').slice(0, 100);
+    const tierRaw = String(body.tier || req.query.tier || 'premium').toLowerCase();
+    const tier = ['standard', 'premium', 'lifetime', 'trial'].includes(tierRaw) ? tierRaw : 'premium';
+    const days = Number(body.durationDays || req.query.days || (tier === 'lifetime' ? 0 : 30));
+    const quantity = Math.max(1, Math.min(20, Number(body.quantity || 1)));
+    const expiresAt = tier === 'lifetime' || days <= 0 ? null : new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+
+    const minted = [];
+    const nowIso = new Date().toISOString();
+    for (let i = 0; i < quantity; i++) {
+      const keyVal = generateLicenseKey(store.data.settings.defaultKeyPrefix || 'VOLTX');
+      store.data.keys.unshift({
+        id: randomId('key', 8),
+        key: keyVal,
+        projectId: project.id,
+        label: `Order: ${buyer}`,
+        tier,
+        status: 'active',
+        hwid: null,
+        boundDevices: [],
+        maxDevices: tier === 'lifetime' ? 2 : 1,
+        ip: null,
+        executionCount: 0,
+        expiresAt,
+        lastUsedAt: null,
+        lastHwidResetAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      minted.push(keyVal);
+    }
+
+    store.recordOrder({
+      provider,
+      buyer,
+      projectId: project.id,
+      projectName: project.name,
+      tier,
+      quantity,
+      keys: minted.map(maskKey),
+    });
+
+    store.addLog({
+      type: 'key_created',
+      status: 'success',
+      projectId: project.id,
+      keyPreview: minted.length === 1 ? maskKey(minted[0]) : `${minted.length} keys`,
+      ip: getClientIp(req),
+      message: `Storefront webhook (${provider}) minted ${minted.length} ${tier} key(s) for ${buyer}.`,
+    });
+
+    if (store.data.settings.webhookEvents.storeOrder) {
+      sendDiscordWebhook(store, {
+        title: 'Storefront Order Fulfilled',
+        description: `Auto-minted **${minted.length}** ${tier} key(s) for **${project.name}**.`,
+        status: 'success',
+        fields: [
+          { name: 'Provider', value: provider, inline: true },
+          { name: 'Buyer', value: buyer, inline: true },
+        ],
+      }).catch(() => {});
+    }
+
+    store.saveNow();
+    res.status(201).json({ ok: true, keys: minted, project: project.name, tier, expiresAt });
+  });
+
   // Serves dynamic Luau bootstrap loader for a given script loaderToken
   router.get('/loader/:loaderToken', apiLimiter, (req, res) => {
     const token = String(req.params.loaderToken || '').trim();
@@ -633,7 +799,7 @@ function createV1Router(store, config) {
     res.send(loaderCode);
   });
 
-  // Delivers decrypted Lua payload only with a valid active sessionToken
+  // Delivers decrypted + protected Lua payload (minify, string-encode, watermark, anti-tamper)
   router.post('/execute/:loaderToken', apiLimiter, (req, res) => {
     const ip = getClientIp(req);
     const token = String(req.params.loaderToken || '').trim();
@@ -655,12 +821,45 @@ function createV1Router(store, config) {
       return res.status(403).json({ ok: false, error: 'HWID_MISMATCH', message: 'HWID mismatch during payload delivery.' });
     }
 
-    let code = '';
+    const project = store.data.projects.find((p) => p.id === script.projectId);
+    let rawCode = '';
     try {
-      code = decryptPayload(script.encryptedPayload, config.masterKey);
+      rawCode = decryptPayload(script.encryptedPayload, config.masterKey);
     } catch {
       return res.status(500).json({ ok: false, error: 'DECRYPT_FAILED', message: 'Failed to decrypt stored script payload.' });
     }
+
+    const prot = script.protection || { watermark: true, minify: false, encodeStrings: false, antiTamper: false };
+    let traceId = null;
+    if (prot.watermark) {
+      traceId = createTraceId(config.masterKey, {
+        keyId: sess.keyId,
+        projectId: script.projectId,
+        hwid: hwid || sess.hwid || '',
+        issuedAt: Date.now(),
+      });
+      store.recordTrace({
+        traceId,
+        projectId: script.projectId,
+        scriptId: script.id,
+        keyId: sess.keyId,
+        keyPreview: sess.keyPreview,
+        hwid: hwid || sess.hwid || null,
+        ip,
+      });
+    }
+
+    const finalCode = protectLuaPayload(rawCode, {
+      minify: Boolean(prot.minify),
+      encodeStrings: Boolean(prot.encodeStrings),
+      watermark: Boolean(prot.watermark),
+      antiTamper: Boolean(prot.antiTamper),
+      traceId,
+      baseUrl: getBaseUrl(req, config),
+      appId: project?.appId || '',
+      sessionToken,
+      hwid: hwid || sess.hwid || '',
+    });
 
     script.executionCount = (script.executionCount || 0) + 1;
     script.updatedAt = new Date().toISOString();
@@ -668,20 +867,23 @@ function createV1Router(store, config) {
       type: 'script_loaded',
       status: 'success',
       projectId: script.projectId,
+      keyPreview: sess.keyPreview || null,
       hwid: hwid || sess.hwid || null,
       ip,
-      message: `Delivered encrypted script "${script.name}" (v${script.version}).`,
+      message: `Delivered "${script.name}" v${script.version}${traceId ? ` [${traceId}]` : ''}.`,
     });
     store.scheduleSave();
 
-    res.setHeader('X-VoltX-SHA256', script.sha256Hash);
+    res.setHeader('X-VoltX-SHA256', sha256(finalCode));
+    if (traceId) res.setHeader('X-VoltX-Trace', traceId);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       name: script.name,
       version: script.version,
-      sha256: script.sha256Hash,
-      code,
+      sha256: sha256(finalCode),
+      traceId,
+      code: finalCode,
     });
   });
 

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Volt X — Get a Free License Key</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="description" content="Complete anti-bypass checkpoints to receive a temporary Volt X Lua license key." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container site-header-inner">
+      <a href="/" class="brand" aria-label="Volt X Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+          </svg>
+        </span>
+        <span>Volt <span class="brand-x">X</span></span>
+      </a>
+      <div class="header-actions">
+        <a href="/#checker" class="btn btn-secondary btn-sm">Check Key</a>
+        <a href="/dashboard" class="btn btn-primary btn-sm">Admin Console</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container" style="padding: 64px 24px 80px; max-width: 720px;">
+    <div style="margin-bottom: 32px;">
+      <span class="section-kicker">Checkpoint Key System</span>
+      <h1 style="margin: 0 0 10px; font-family: var(--font-display); font-size: clamp(28px, 4vw, 38px); letter-spacing: -0.03em;">
+        Claim a temporary license key.
+      </h1>
+      <p style="margin: 0; color: var(--text-secondary); font-size: 15px;">
+        Server-timed checkpoints prevent bypasses and automatically mint a fresh HWID-ready key when you finish.
+      </p>
+    </div>
+
+    <div class="panel" id="getkey-panel">
+      <div class="panel-head">
+        <h3 id="gk-heading">Select a Project</h3>
+        <span class="badge badge-info" id="gk-step-badge">Ready</span>
+      </div>
+      <div class="panel-body" id="gk-body">
+        <div style="color: var(--text-muted); font-size: 13.5px;">Loading available projects...</div>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/js/getkey.js"></script>
+</body>
+</html>

@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Volt X — Admin Console</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <meta name="description" content="Manage Volt X projects, Lua license keys, HWID bindings, encrypted script payloads, blacklists, and authentication telemetry." />
+  <meta name="description" content="Manage Volt X projects, Lua license keys, HWID bindings, encrypted script payloads, remote vars, live sessions, blacklists, and team roles." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
-  <!-- Auth Screen (First-Time Setup or Sign In) -->
+  <!-- Auth Screen (First-Time Setup or Sign In + Optional 2FA) -->
   <div id="auth-screen" class="auth-screen hidden">
     <div class="auth-card">
       <a href="/" class="brand">
@@ -41,16 +41,20 @@
           <label for="auth-password">Password</label>
           <input id="auth-password" type="password" class="input" placeholder="••••••••" autocomplete="current-password" required />
         </div>
+        <div class="field hidden" id="auth-totp-field">
+          <label for="auth-totp">2FA Authenticator or Recovery Code</label>
+          <input id="auth-totp" type="text" class="input mono" placeholder="123456 or XXXX-XXXX" autocomplete="one-time-code" />
+        </div>
         <label class="checkbox-row hidden" id="auth-seed-field">
           <input id="auth-seed" type="checkbox" checked />
-          <span>Load sample projects, keys, and telemetry to explore right away</span>
+          <span>Load sample projects, keys, vars, and telemetry to explore right away</span>
         </label>
         <button type="submit" class="btn btn-primary btn-lg" id="auth-submit-btn" style="width:100%;margin-top:4px;">Sign In</button>
       </form>
 
       <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12.5px;color:var(--text-muted);">
-        <a href="/" style="color:var(--text-secondary);">← Back to Landing</a>
-        <span class="mono">v2.0.0</span>
+        <a href="/" style="color:var(--text-secondary);">← Back to Portal</a>
+        <span class="mono">v2.5.0</span>
       </div>
     </div>
   </div>
@@ -85,36 +89,60 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="M10.85 12.15L19 4M18 5l2 2M15 8l2 2"/></svg>
         License Keys
       </button>
-      <button type="button" class="nav-item" data-view="scripts">
+      <button type="button" class="nav-item admin-only" data-view="scripts">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg>
         Lua Scripts
       </button>
+      <button type="button" class="nav-item admin-only" data-view="variables">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h10M4 17h14"/></svg>
+        Remote Vars
+      </button>
 
-      <div class="nav-section-label">Security &amp; Ops</div>
-      <button type="button" class="nav-item" data-view="simulator">
+      <div class="nav-section-label admin-only">Security &amp; Ops</div>
+      <button type="button" class="nav-item admin-only" data-view="sessions">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+        Live Sessions
+      </button>
+      <button type="button" class="nav-item admin-only" data-view="traces">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        Leak Tracer
+      </button>
+      <button type="button" class="nav-item admin-only" data-view="simulator">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
         API Simulator
       </button>
-      <button type="button" class="nav-item" data-view="blacklist">
+      <button type="button" class="nav-item admin-only" data-view="orders">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2l1 4h10l1-4M3 6h18l-2 14H5L3 6z"/></svg>
+        Store Orders
+      </button>
+      <button type="button" class="nav-item owner-only" data-view="team">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>
+        Team &amp; Resellers
+      </button>
+      <button type="button" class="nav-item admin-only" data-view="blacklist">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>
         Blacklist
       </button>
-      <button type="button" class="nav-item" data-view="logs">
+      <button type="button" class="nav-item admin-only" data-view="logs">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
         Audit Logs
       </button>
-      <button type="button" class="nav-item" data-view="settings">
+      <button type="button" class="nav-item admin-only" data-view="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
         Settings
       </button>
 
       <div class="sidebar-footer">
         <div class="user-chip">
-          <div class="user-chip-name" id="admin-name">Owner</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="user-chip-name" id="admin-name">Owner</span>
+            <span class="badge badge-neutral" id="admin-role-badge" style="font-size:10px;">owner</span>
+          </div>
           <div class="user-chip-email" id="admin-email">—</div>
+          <div class="hint mono hidden" id="reseller-credits-chip" style="margin-top:4px;color:var(--volt);"></div>
         </div>
         <div style="display:flex;gap:6px;">
-          <a href="/" class="btn btn-secondary btn-sm" style="flex:1;">Portal</a>
+          <a href="/getkey" class="btn btn-secondary btn-sm" style="flex:1;">GetKey</a>
           <button type="button" class="btn btn-ghost btn-sm" id="logout-btn" style="flex:1;">Sign Out</button>
         </div>
       </div>
@@ -127,6 +155,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
           </button>
           <h1 class="topbar-title" id="topbar-title">Overview</h1>
+          <span class="badge badge-active" id="sse-badge" title="Real-time SSE event stream">Live</span>
         </div>
         <div style="display:flex;align-items:center;gap:10px;">
           <span class="badge badge-warn hidden" id="maintenance-badge">Maintenance On</span>
@@ -142,9 +171,7 @@
             <span>Your workspace has no projects yet. Create one manually or load sample data to test everything right away.</span>
             <button type="button" class="btn btn-primary btn-sm" id="seed-sample-btn">Load Sample Data</button>
           </div>
-
           <div class="kpi-grid" id="kpi-grid"></div>
-
           <div class="overview-grid">
             <div class="panel">
               <div class="panel-head">
@@ -156,31 +183,19 @@
               </div>
               <div class="panel-body" id="overview-chart-wrap"></div>
             </div>
-
             <div class="panel">
-              <div class="panel-head">
-                <h3>License Tier Breakdown</h3>
-              </div>
+              <div class="panel-head"><h3>License Tier Breakdown</h3></div>
               <div class="panel-body" id="overview-tiers"></div>
             </div>
           </div>
-
           <div class="panel">
             <div class="panel-head">
               <h3>Recent Security &amp; Auth Events</h3>
-              <button type="button" class="btn btn-ghost btn-sm" data-goto="logs">View All Logs →</button>
+              <button type="button" class="btn btn-ghost btn-sm admin-only" data-goto="logs">View All Logs →</button>
             </div>
             <div class="table-scroll">
               <table class="table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Event</th>
-                    <th>Project</th>
-                    <th>Key</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
+                <thead><tr><th>Time</th><th>Event</th><th>Project</th><th>Key</th><th>Message</th></tr></thead>
                 <tbody id="overview-logs-body"></tbody>
               </table>
             </div>
@@ -190,8 +205,8 @@
         <!-- PROJECTS -->
         <section id="view-projects" class="view-panel">
           <div class="toolbar">
-            <div class="hint" style="flex:1;">Each project has isolated license keys, encrypted scripts, an <code>appId</code>, and an HMAC-SHA256 <code>appSecret</code>.</div>
-            <button type="button" class="btn btn-primary btn-sm" id="new-project-btn">+ New Project</button>
+            <div class="hint" style="flex:1;">Isolated projects with App ID, HMAC-SHA256 secret, HWID policy, and optional <code>/getkey</code> checkpoints.</div>
+            <button type="button" class="btn btn-primary btn-sm admin-only" id="new-project-btn">+ New Project</button>
           </div>
           <div class="projects-grid" id="projects-grid"></div>
         </section>
@@ -202,27 +217,16 @@
             <div class="search-box">
               <input id="keys-search" type="search" class="input input-sm" placeholder="Search key, label, HWID, or IP..." />
             </div>
-            <select id="keys-filter-project" class="select select-sm" style="width:170px;">
-              <option value="">All Projects</option>
-            </select>
+            <select id="keys-filter-project" class="select select-sm" style="width:170px;"><option value="">All Projects</option></select>
             <select id="keys-filter-status" class="select select-sm" style="width:130px;">
-              <option value="">All Status</option>
-              <option value="active">Active</option>
-              <option value="paused">Paused</option>
-              <option value="banned">Banned</option>
-              <option value="expired">Expired</option>
+              <option value="">All Status</option><option value="active">Active</option><option value="paused">Paused</option><option value="banned">Banned</option><option value="expired">Expired</option>
             </select>
             <select id="keys-filter-tier" class="select select-sm" style="width:130px;">
-              <option value="">All Tiers</option>
-              <option value="lifetime">Lifetime</option>
-              <option value="premium">Premium</option>
-              <option value="standard">Standard</option>
-              <option value="trial">Trial</option>
+              <option value="">All Tiers</option><option value="lifetime">Lifetime</option><option value="premium">Premium</option><option value="standard">Standard</option><option value="trial">Trial</option>
             </select>
             <button type="button" class="btn btn-secondary btn-sm" id="export-keys-csv-btn">Export CSV</button>
             <button type="button" class="btn btn-primary btn-sm" id="open-gen-keys-btn">+ Generate</button>
           </div>
-
           <div id="keys-bulk-bar" class="bulk-bar hidden">
             <span><strong id="keys-selected-count">0</strong> selected</span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -234,21 +238,13 @@
               <button type="button" class="btn btn-danger btn-sm" data-bulk="delete">Delete</button>
             </div>
           </div>
-
           <div class="panel">
             <div class="table-scroll">
               <table class="table">
                 <thead>
                   <tr>
                     <th style="width:32px;"><input type="checkbox" id="keys-select-all" aria-label="Select all keys" /></th>
-                    <th>License Key</th>
-                    <th>Project / Label</th>
-                    <th>Tier</th>
-                    <th>Status</th>
-                    <th>HWID</th>
-                    <th>Uses</th>
-                    <th>Expires</th>
-                    <th style="text-align:right;">Actions</th>
+                    <th>License Key</th><th>Project / Label</th><th>Tier</th><th>Status</th><th>HWID</th><th>Uses</th><th>Expires</th><th style="text-align:right;">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="keys-table-body"></tbody>
@@ -260,16 +256,14 @@
         <!-- LUA SCRIPTS VAULT -->
         <section id="view-scripts" class="view-panel">
           <div class="toolbar">
-            <div class="hint" style="flex:1;">Payloads are encrypted with AES-256-GCM at rest and delivered only after a valid <code>sessionToken</code> check.</div>
+            <div class="hint" style="flex:1;">AES-256-GCM encrypted at rest with per-script minify, string encoding, trace watermarking, and anti-HTTP-spy guards.</div>
             <button type="button" class="btn btn-primary btn-sm" id="new-script-btn">+ New Script</button>
           </div>
-
           <div class="studio-layout">
             <div class="panel">
               <div class="panel-head"><h3>Stored Scripts</h3></div>
               <div class="script-list" id="scripts-list"></div>
             </div>
-
             <div class="panel" id="script-editor-panel">
               <div class="panel-head">
                 <div>
@@ -283,12 +277,66 @@
                   <button type="button" class="btn btn-primary btn-sm" id="save-script-btn">Save Changes</button>
                 </div>
               </div>
-              <div class="panel-body" id="editor-body">
-                <div class="empty-state">
-                  <h4>No script selected</h4>
-                  <p>Pick a script from the left panel or create a new encrypted Lua payload.</p>
-                </div>
-              </div>
+              <div class="panel-body" id="editor-body"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- REMOTE SERVER VARIABLES -->
+        <section id="view-variables" class="view-panel">
+          <div class="panel" style="margin-bottom:16px;">
+            <div class="panel-head"><h3>Add Remote Variable</h3></div>
+            <div class="panel-body">
+              <form id="var-form" style="display:grid;grid-template-columns:180px 180px 1fr auto auto;gap:10px;align-items:end;">
+                <div class="field"><label for="var-project">Project</label><select id="var-project" class="select"></select></div>
+                <div class="field"><label for="var-name">Key Name</label><input id="var-name" class="input mono" placeholder="OFFSET_SEED" required /></div>
+                <div class="field"><label for="var-value">Value (string or JSON)</label><input id="var-value" class="input mono" placeholder='{"enabled":true}' required /></div>
+                <label class="checkbox-row" style="height:38px;"><input id="var-secret" type="checkbox" checked /><span>Encrypt</span></label>
+                <button type="submit" class="btn btn-primary" style="height:38px;">Save Var</button>
+              </form>
+              <p class="hint" style="margin:10px 0 0;">Verified Lua clients fetch variables via <code>client:getVar("NAME")</code> or <code>POST /api/v1/vars</code>.</p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="table-scroll">
+              <table class="table">
+                <thead><tr><th>Project</th><th>Name</th><th>Value</th><th>Storage</th><th style="text-align:right;">Action</th></tr></thead>
+                <tbody id="vars-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- LIVE ACTIVE SESSIONS -->
+        <section id="view-sessions" class="view-panel">
+          <div class="toolbar">
+            <div class="hint" style="flex:1;">Currently authenticated Lua loader sessions. Clicking <strong>Kill</strong> revokes the session token immediately.</div>
+            <span class="badge badge-active" id="sessions-count-badge">0 active</span>
+          </div>
+          <div class="panel">
+            <div class="table-scroll">
+              <table class="table">
+                <thead><tr><th>Session ID</th><th>Project</th><th>Key</th><th>HWID</th><th>IP</th><th>Last Heartbeat</th><th style="text-align:right;">Action</th></tr></thead>
+                <tbody id="sessions-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ANTI-LEAK TRACER -->
+        <section id="view-traces" class="view-panel">
+          <div class="toolbar">
+            <div class="search-box">
+              <input id="traces-search" type="search" class="input input-sm mono" placeholder="Paste VX_TRACE_... watermark, key preview, or HWID..." />
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="traces-search-btn">Trace Leaker</button>
+          </div>
+          <div class="panel">
+            <div class="table-scroll">
+              <table class="table">
+                <thead><tr><th>Watermark Trace ID</th><th>Project</th><th>Key</th><th>HWID</th><th>IP</th><th>Issued At</th></tr></thead>
+                <tbody id="traces-table-body"></tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -299,39 +347,61 @@
             <div class="panel">
               <div class="panel-head"><h3>Live Auth Request Builder</h3></div>
               <div class="panel-body" style="display:flex;flex-direction:column;gap:14px;">
-                <div class="field">
-                  <label for="sim-project">Project</label>
-                  <select id="sim-project" class="select"></select>
-                </div>
-                <div class="field">
-                  <label for="sim-key">License Key</label>
-                  <input id="sim-key" type="text" class="input mono" placeholder="VOLTX-XXXX-XXXX-XXXX-XXXX" />
-                </div>
-                <div class="field">
-                  <label for="sim-hwid">Simulated HWID</label>
-                  <input id="sim-hwid" type="text" class="input mono" value="HWID-SIM-9012-AAFF" />
-                </div>
-                <label class="checkbox-row">
-                  <input id="sim-use-hmac" type="checkbox" checked />
-                  <span>Request challenge nonce &amp; sign with project HMAC-SHA256 secret</span>
-                </label>
+                <div class="field"><label for="sim-project">Project</label><select id="sim-project" class="select"></select></div>
+                <div class="field"><label for="sim-key">License Key</label><input id="sim-key" type="text" class="input mono" placeholder="VOLTX-XXXX-XXXX-XXXX-XXXX" /></div>
+                <div class="field"><label for="sim-hwid">Simulated HWID</label><input id="sim-hwid" type="text" class="input mono" value="HWID-SIM-9012-AAFF" /></div>
+                <label class="checkbox-row"><input id="sim-use-hmac" type="checkbox" checked /><span>Request challenge nonce &amp; sign with project HMAC-SHA256 secret</span></label>
                 <div class="form-row" style="flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary" id="sim-verify-btn">Run /verify Flow</button>
                   <button type="button" class="btn btn-secondary" id="sim-heartbeat-btn">Test /heartbeat</button>
                   <button type="button" class="btn btn-secondary" id="sim-tamper-btn">Test Bad Signature</button>
                 </div>
-                <p class="hint" style="margin:0;">Requests execute live against the server API and appear in Audit Logs immediately.</p>
               </div>
             </div>
-
             <div class="panel">
-              <div class="panel-head">
-                <h3>Response Inspector</h3>
-                <span class="mono hint" id="sim-status-meta">Idle</span>
+              <div class="panel-head"><h3>Response Inspector</h3><span class="mono hint" id="sim-status-meta">Idle</span></div>
+              <div class="panel-body"><pre class="sim-output" id="sim-output">// Click "Run /verify Flow" to execute a real two-step challenge + verify handshake.</pre></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- STOREFRONT ORDERS -->
+        <section id="view-orders" class="view-panel">
+          <div class="panel" style="margin-bottom:16px;">
+            <div class="panel-head">
+              <h3>Storefront Auto-Delivery Webhook</h3>
+              <button type="button" class="btn btn-secondary btn-sm owner-only" id="rotate-store-webhook-btn">Rotate Secret</button>
+            </div>
+            <div class="panel-body">
+              <div class="cred-box" style="margin-bottom:10px;">
+                <code id="store-webhook-url">—</code>
+                <button type="button" class="btn btn-ghost btn-sm" id="copy-store-webhook-btn">Copy URL</button>
               </div>
-              <div class="panel-body">
-                <pre class="sim-output" id="sim-output">// Click "Run /verify Flow" to execute a real two-step challenge + verify handshake.</pre>
-              </div>
+              <p class="hint" style="margin:0;">POST orders from Sellix, Sellpass, Payhip, Stripe, or custom bots to automatically mint and log keys. Optional query params: <code>?projectId=...&amp;tier=premium&amp;days=30</code>.</p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="table-scroll">
+              <table class="table">
+                <thead><tr><th>Date</th><th>Provider</th><th>Buyer</th><th>Project</th><th>Tier</th><th>Qty</th><th>Keys</th></tr></thead>
+                <tbody id="orders-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TEAM & RESELLERS -->
+        <section id="view-team" class="view-panel">
+          <div class="toolbar">
+            <div class="hint" style="flex:1;">Create sub-admin or credit-limited reseller accounts scoped to specific projects.</div>
+            <button type="button" class="btn btn-primary btn-sm" id="new-member-btn">+ Add Team Member</button>
+          </div>
+          <div class="panel">
+            <div class="table-scroll">
+              <table class="table">
+                <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Credits</th><th>2FA</th><th>Last Login</th><th style="text-align:right;">Actions</th></tr></thead>
+                <tbody id="team-table-body"></tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -342,40 +412,17 @@
             <div class="panel-head"><h3>Add Blacklist Rule</h3></div>
             <div class="panel-body">
               <form id="blacklist-form" style="display:grid;grid-template-columns:130px 1fr 1fr auto;gap:10px;align-items:end;">
-                <div class="field">
-                  <label for="blk-type">Type</label>
-                  <select id="blk-type" class="select">
-                    <option value="hwid">HWID</option>
-                    <option value="ip">IP Address</option>
-                    <option value="label">Key Label</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="blk-value">Value</label>
-                  <input id="blk-value" type="text" class="input mono" placeholder="HWID-DEAD-BEEF-0001" required />
-                </div>
-                <div class="field">
-                  <label for="blk-reason">Reason</label>
-                  <input id="blk-reason" type="text" class="input" placeholder="Key sharing / tamper attempt" />
-                </div>
+                <div class="field"><label for="blk-type">Type</label><select id="blk-type" class="select"><option value="hwid">HWID</option><option value="ip">IP Address</option><option value="label">Key Label</option></select></div>
+                <div class="field"><label for="blk-value">Value</label><input id="blk-value" type="text" class="input mono" placeholder="HWID-DEAD-BEEF-0001" required /></div>
+                <div class="field"><label for="blk-reason">Reason</label><input id="blk-reason" type="text" class="input" placeholder="Key sharing / tamper attempt" /></div>
                 <button type="submit" class="btn btn-danger" style="height:38px;">Block</button>
               </form>
             </div>
           </div>
-
           <div class="panel">
             <div class="table-scroll">
               <table class="table">
-                <thead>
-                  <tr>
-                    <th>Type</th>
-                    <th>Value</th>
-                    <th>Reason</th>
-                    <th>Added By</th>
-                    <th>Created</th>
-                    <th style="text-align:right;">Action</th>
-                  </tr>
-                </thead>
+                <thead><tr><th>Type</th><th>Value</th><th>Reason</th><th>Added By</th><th>Created</th><th style="text-align:right;">Action</th></tr></thead>
                 <tbody id="blacklist-table-body"></tbody>
               </table>
             </div>
@@ -385,21 +432,9 @@
         <!-- AUDIT LOGS -->
         <section id="view-logs" class="view-panel">
           <div class="toolbar">
-            <div class="search-box">
-              <input id="logs-search" type="search" class="input input-sm" placeholder="Filter by message, key, HWID, or IP..." />
-            </div>
+            <div class="search-box"><input id="logs-search" type="search" class="input input-sm" placeholder="Filter by message, key, HWID, or IP..." /></div>
             <select id="logs-filter-type" class="select select-sm" style="width:160px;">
-              <option value="">All Events</option>
-              <option value="auth_success">Auth Success</option>
-              <option value="auth_fail">Auth Failed</option>
-              <option value="hwid_mismatch">HWID Mismatch</option>
-              <option value="hwid_reset">HWID Reset</option>
-              <option value="script_loaded">Script Loaded</option>
-              <option value="tamper_alert">Tamper Alert</option>
-              <option value="blacklist_hit">Blacklist Hit</option>
-              <option value="key_created">Key Created</option>
-              <option value="key_updated">Key Updated</option>
-              <option value="admin_login">Admin Login</option>
+              <option value="">All Events</option><option value="auth_success">Auth Success</option><option value="auth_fail">Auth Failed</option><option value="hwid_mismatch">HWID Mismatch</option><option value="hwid_reset">HWID Reset</option><option value="script_loaded">Script Loaded</option><option value="tamper_alert">Tamper Alert</option><option value="blacklist_hit">Blacklist Hit</option><option value="key_created">Key Created</option><option value="key_updated">Key Updated</option><option value="admin_login">Admin Login</option>
             </select>
             <button type="button" class="btn btn-secondary btn-sm" id="export-logs-btn">Export JSON</button>
             <button type="button" class="btn btn-danger btn-sm" id="clear-logs-btn">Clear Logs</button>
@@ -407,17 +442,7 @@
           <div class="panel">
             <div class="table-scroll">
               <table class="table">
-                <thead>
-                  <tr>
-                    <th>Timestamp</th>
-                    <th>Type</th>
-                    <th>Status</th>
-                    <th>Project</th>
-                    <th>Key</th>
-                    <th>HWID / IP</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
+                <thead><tr><th>Timestamp</th><th>Type</th><th>Status</th><th>Project</th><th>Key</th><th>HWID / IP</th><th>Message</th></tr></thead>
                 <tbody id="logs-table-body"></tbody>
               </table>
             </div>
@@ -428,46 +453,33 @@
         <section id="view-settings" class="view-panel">
           <div class="overview-grid">
             <div class="panel">
-              <div class="panel-head"><h3>System &amp; Discord Webhook</h3></div>
+              <div class="panel-head">
+                <h3>System &amp; Discord Webhook</h3>
+                <span class="badge badge-neutral mono" id="storage-mode-badge">json</span>
+              </div>
               <form id="settings-form" class="panel-body" style="display:flex;flex-direction:column;gap:14px;">
                 <div class="form-grid">
-                  <div class="field">
-                    <label for="set-site-name">Brand Name</label>
-                    <input id="set-site-name" type="text" class="input" />
-                  </div>
-                  <div class="field">
-                    <label for="set-prefix">Default Key Prefix</label>
-                    <input id="set-prefix" type="text" class="input mono" maxlength="10" />
-                  </div>
+                  <div class="field"><label for="set-site-name">Brand Name</label><input id="set-site-name" type="text" class="input" /></div>
+                  <div class="field"><label for="set-prefix">Default Key Prefix</label><input id="set-prefix" type="text" class="input mono" maxlength="10" /></div>
                 </div>
-                <div class="field">
-                  <label for="set-announcement">Global Client Announcement</label>
-                  <input id="set-announcement" type="text" class="input" placeholder="Shown to Lua clients on verify if project has no override" />
+                <div class="field"><label for="set-announcement">Global Client Announcement</label><input id="set-announcement" type="text" class="input" /></div>
+                <div style="display:flex;align-items:center;justify-content:space-between;padding:12px;background:var(--bg-code);border:1px solid var(--border);border-radius:var(--radius-sm);">
+                  <div><div style="font-weight:600;font-size:13.5px;">Maintenance Mode</div><div class="hint">Temporarily blocks all <code>/api/v1/verify</code> requests.</div></div>
+                  <label class="switch"><input id="set-maintenance" type="checkbox" /><span class="switch-track"></span></label>
                 </div>
                 <div style="display:flex;align-items:center;justify-content:space-between;padding:12px;background:var(--bg-code);border:1px solid var(--border);border-radius:var(--radius-sm);">
-                  <div>
-                    <div style="font-weight:600;font-size:13.5px;">Maintenance Mode</div>
-                    <div class="hint">Temporarily blocks all <code>/api/v1/verify</code> requests.</div>
-                  </div>
-                  <label class="switch">
-                    <input id="set-maintenance" type="checkbox" />
-                    <span class="switch-track"></span>
-                  </label>
+                  <div><div style="font-weight:600;font-size:13.5px;">Auto-Blacklist on Tamper</div><div class="hint">Automatically bans HWIDs reported by client anti-HTTP-spy hooks.</div></div>
+                  <label class="switch"><input id="set-auto-ban" type="checkbox" /><span class="switch-track"></span></label>
                 </div>
-                <div class="field">
-                  <label for="set-maintenance-msg">Maintenance Message</label>
-                  <input id="set-maintenance-msg" type="text" class="input" />
-                </div>
-                <div class="field">
-                  <label for="set-webhook">Discord Webhook URL</label>
-                  <input id="set-webhook" type="url" class="input mono" placeholder="https://discord.com/api/webhooks/..." />
-                </div>
+                <div class="field"><label for="set-maintenance-msg">Maintenance Message</label><input id="set-maintenance-msg" type="text" class="input" /></div>
+                <div class="field"><label for="set-webhook">Discord Webhook URL</label><input id="set-webhook" type="url" class="input mono" placeholder="https://discord.com/api/webhooks/..." /></div>
                 <div style="display:flex;flex-wrap:wrap;gap:14px;">
                   <label class="checkbox-row"><input type="checkbox" id="wh-authFail" /><span>Failed Auths</span></label>
                   <label class="checkbox-row"><input type="checkbox" id="wh-hwidMismatch" /><span>HWID Mismatch</span></label>
                   <label class="checkbox-row"><input type="checkbox" id="wh-tamperAlert" /><span>Tamper Alerts</span></label>
                   <label class="checkbox-row"><input type="checkbox" id="wh-blacklistHit" /><span>Blacklist Hits</span></label>
                   <label class="checkbox-row"><input type="checkbox" id="wh-keyCreated" /><span>Keys Created</span></label>
+                  <label class="checkbox-row"><input type="checkbox" id="wh-storeOrder" /><span>Store Orders</span></label>
                 </div>
                 <div class="form-row" style="justify-content:space-between;flex-wrap:wrap;padding-top:6px;">
                   <button type="button" class="btn btn-secondary" id="test-webhook-btn">Send Test Webhook</button>
@@ -476,20 +488,36 @@
               </form>
             </div>
 
-            <div class="panel">
-              <div class="panel-head"><h3>Admin Password</h3></div>
-              <form id="password-form" class="panel-body" style="display:flex;flex-direction:column;gap:14px;">
-                <div class="field">
-                  <label for="pw-current">Current Password</label>
-                  <input id="pw-current" type="password" class="input" required />
+            <div style="display:flex;flex-direction:column;gap:16px;">
+              <div class="panel">
+                <div class="panel-head"><h3>Two-Factor Auth (TOTP 2FA)</h3><span class="badge badge-neutral" id="twofa-badge">Off</span></div>
+                <div class="panel-body" id="twofa-panel-body"></div>
+              </div>
+
+              <div class="panel owner-only">
+                <div class="panel-head"><h3>Encrypted Backup &amp; Restore</h3></div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+                  <div class="field">
+                    <label for="backup-passphrase">Optional Encryption Passphrase</label>
+                    <input id="backup-passphrase" type="password" class="input" placeholder="Leave blank for plain JSON backup" />
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary btn-sm" id="export-backup-btn">Export Backup</button>
+                    <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                      Restore Backup<input type="file" id="restore-backup-file" accept=".json" class="hidden" />
+                    </label>
+                  </div>
                 </div>
-                <div class="field">
-                  <label for="pw-new">New Password (min 8 chars)</label>
-                  <input id="pw-new" type="password" class="input" minlength="8" required />
-                </div>
-                <button type="submit" class="btn btn-secondary" style="align-self:flex-start;">Update Password</button>
-                <p class="hint" style="margin:0;">Changing your password revokes all other active console sessions.</p>
-              </form>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head"><h3>Admin Password</h3></div>
+                <form id="password-form" class="panel-body" style="display:flex;flex-direction:column;gap:14px;">
+                  <div class="field"><label for="pw-current">Current Password</label><input id="pw-current" type="password" class="input" required /></div>
+                  <div class="field"><label for="pw-new">New Password (min 8 chars)</label><input id="pw-new" type="password" class="input" minlength="8" required /></div>
+                  <button type="submit" class="btn btn-secondary" style="align-self:flex-start;">Update Password</button>
+                </form>
+              </div>
             </div>
           </div>
         </section>
@@ -512,7 +540,6 @@
   </div>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
-
   <script src="/js/dashboard.js"></script>
 </body>
 </html>

@@ -1,0 +1,19 @@
+services:
+  voltx:
+    build: .
+    container_name: volt-x-auth
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - HOST=0.0.0.0
+      - VOLTX_DATA_DIR=/app/data
+      - VOLTX_STORAGE=${VOLTX_STORAGE:-json}
+      - TRUST_PROXY=${TRUST_PROXY:-true}
+    volumes:
+      - ./data:/app/data

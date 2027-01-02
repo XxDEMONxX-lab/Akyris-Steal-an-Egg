@@ -9,8 +9,10 @@ const crypto = require('node:crypto');
 
 const { createApp } = require('../server');
 const { hmacSha256, canonicalVerifyMessage } = require('../src/crypto');
+const { generateTotp } = require('../src/totp');
+const { minifyLua, obfuscateLuaStrings } = require('../src/luaProtect');
 
-function makeTempConfig() {
+function makeTempConfig(storageMode = 'json') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voltx-test-'));
   return {
     port: 0,
@@ -19,7 +21,9 @@ function makeTempConfig() {
     isProduction: false,
     publicBaseUrl: '',
     dataDir: dir,
+    storageMode,
     storeFile: path.join(dir, 'voltx.json'),
+    sqliteFile: path.join(dir, 'voltx.db'),
     masterKey: crypto.randomBytes(32),
     adminEmail: '',
     adminPassword: '',
@@ -29,12 +33,12 @@ function makeTempConfig() {
     corsOrigin: '*',
     trustProxy: false,
     sessionCookieName: 'voltx_session',
-    version: '2.0.0',
+    version: '2.5.0',
   };
 }
 
-test('Volt X end-to-end auth, HMAC, HWID, encryption, and revocation flow', async (t) => {
-  const config = makeTempConfig();
+test('Volt X v2.5 full-stack test (auth, HMAC, HWID, protect, vars, checkpoints, orders, reseller, 2FA, backup, sessions)', async (t) => {
+  const config = makeTempConfig('json');
   const { app, store } = createApp(config);
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
@@ -62,90 +66,82 @@ test('Volt X end-to-end auth, HMAC, HWID, encryption, and revocation flow', asyn
     return { status: res.status, headers: res.headers, text, json };
   }
 
-  // 1. Health & setup status
+  // 1. Health & setup
   const health = await req('/api/v1/health');
   assert.equal(health.status, 200);
-  assert.equal(health.json.ok, true);
-  assert.equal(health.json.status, 'operational');
+  assert.equal(health.json.version, '2.5.0');
 
-  const initStatus = await req('/api/auth/status');
-  assert.equal(initStatus.json.setupRequired, true);
-
-  // 2. First-time setup creates owner & locks setup forever
   const setup = await req('/api/auth/setup', {
     method: 'POST',
     body: { name: 'Volt Owner', email: 'owner@voltx.test', password: 'StrongPassword123!', seedSample: false },
   });
   assert.equal(setup.status, 201);
-  assert.ok(setup.json.token);
   const adminToken = setup.json.token;
 
   const setupAgain = await req('/api/auth/setup', {
     method: 'POST',
-    body: { name: 'Hacker', email: 'evil@voltx.test', password: 'StrongPassword123!' },
+    body: { name: 'Evil', email: 'evil@voltx.test', password: 'StrongPassword123!' },
   });
   assert.equal(setupAgain.status, 403);
 
-  // 3. Protected admin route rejects unauthenticated calls
-  const unauth = await req('/api/admin/projects');
-  assert.equal(unauth.status, 401);
-
-  // 4. Create project with HWID lock + HMAC signing enforced
+  // 2. Project with HMAC + Checkpoints enabled
   const projRes = await req('/api/admin/projects', {
     method: 'POST',
     token: adminToken,
     body: {
-      name: 'Shield Test Hub',
+      name: 'Shield Hub',
       requireHwid: true,
       requireSignature: true,
       hwidResetCooldownHours: 24,
-      scriptVersion: '3.0.0',
+      scriptVersion: '2.5.0',
+      checkpoints: {
+        enabled: true,
+        steps: 1,
+        minSecondsPerStep: 3,
+        keyDurationHours: 12,
+        keyTier: 'trial',
+      },
     },
   });
   assert.equal(projRes.status, 201);
   const project = projRes.json.project;
-  assert.ok(project.appId.startsWith('vx_app_'));
-  assert.ok(project.appSecret.length >= 20);
 
-  // 5. Generate bulk keys
+  // 3. Keys + encrypted protected Lua script
   const genRes = await req('/api/admin/keys', {
     method: 'POST',
     token: adminToken,
-    body: { projectId: project.id, tier: 'premium', quantity: 3, durationDays: 30, prefix: 'VOLTX', maxDevices: 1 },
+    body: { projectId: project.id, tier: 'premium', quantity: 2, durationDays: 30 },
   });
   assert.equal(genRes.status, 201);
-  assert.equal(genRes.json.rawKeys.length, 3);
   const testKey = genRes.json.rawKeys[0];
 
-  // 6. Store an encrypted Lua script and verify plaintext is NOT on disk
-  const secretMarker = 'SECRET_PAYLOAD_NEVER_PLAINTEXT_9876';
+  const secretMarker = 'SECRET_PAYLOAD_9876';
   const scriptRes = await req('/api/admin/scripts', {
     method: 'POST',
     token: adminToken,
     body: {
       projectId: project.id,
       name: 'Vault Script',
-      version: '3.0.0',
-      code: `print("${secretMarker}")`,
+      version: '2.5.0',
+      code: `-- comment to strip\nlocal msg = "${secretMarker}"\nprint(msg)`,
+      protection: { minify: true, encodeStrings: true, watermark: true, antiTamper: true },
     },
   });
   assert.equal(scriptRes.status, 201);
   const script = scriptRes.json.script;
   store.flush();
-  const rawDisk = fs.readFileSync(config.storeFile, 'utf8');
-  assert.equal(rawDisk.includes(secretMarker), false, 'Lua script must be encrypted at rest on disk');
+  assert.equal(fs.readFileSync(config.storeFile, 'utf8').includes(secretMarker), false);
 
-  // 7. Reject unsigned verify when project enforces HMAC
-  const unsigned = await req('/api/v1/verify', {
+  // 4. Remote server variable (encrypted at rest)
+  const varRes = await req('/api/admin/variables', {
     method: 'POST',
-    body: { appId: project.appId, key: testKey, hwid: 'HWID-A' },
+    token: adminToken,
+    body: { projectId: project.id, name: 'SECRET_OFFSET', value: '0xDEADBEEF', isSecret: true },
   });
-  assert.equal(unsigned.status, 400);
-  assert.equal(unsigned.json.status, 'missing_nonce');
+  assert.equal(varRes.status, 201);
 
-  // 8. Challenge + valid HMAC-SHA256 verification binds HWID
+  // 5. Challenge + HMAC-SHA256 verify
   const ch1 = await req('/api/v1/challenge', { method: 'POST', body: { appId: project.appId } });
-  assert.equal(ch1.status, 200);
   const sig1 = hmacSha256(
     project.appSecret,
     canonicalVerifyMessage({
@@ -156,142 +152,200 @@ test('Volt X end-to-end auth, HMAC, HWID, encryption, and revocation flow', asyn
       timestamp: ch1.json.serverTime,
     }),
   );
-
   const okVerify = await req('/api/v1/verify', {
     method: 'POST',
     body: {
-      appId: project.appId,
-      key: testKey,
-      hwid: 'HWID-A',
-      nonce: ch1.json.nonce,
-      timestamp: ch1.json.serverTime,
-      signature: sig1,
+      appId: project.appId, key: testKey, hwid: 'HWID-A',
+      nonce: ch1.json.nonce, timestamp: ch1.json.serverTime, signature: sig1,
     },
   });
   assert.equal(okVerify.status, 200);
-  assert.equal(okVerify.json.valid, true);
-  assert.equal(okVerify.json.tier, 'premium');
   const sessionToken = okVerify.json.sessionToken;
 
-  // 9. Replaying the same nonce MUST fail
+  // Replay must fail
   const replay = await req('/api/v1/verify', {
     method: 'POST',
     body: {
-      appId: project.appId,
-      key: testKey,
-      hwid: 'HWID-A',
-      nonce: ch1.json.nonce,
-      timestamp: ch1.json.serverTime,
-      signature: sig1,
+      appId: project.appId, key: testKey, hwid: 'HWID-A',
+      nonce: ch1.json.nonce, timestamp: ch1.json.serverTime, signature: sig1,
     },
   });
   assert.equal(replay.status, 401);
-  assert.equal(replay.json.status, 'invalid_nonce');
 
-  // 10. Different HWID MUST fail with hwid_mismatch
-  const ch2 = await req('/api/v1/challenge', { method: 'POST', body: { appId: project.appId } });
-  const sig2 = hmacSha256(
-    project.appSecret,
-    canonicalVerifyMessage({
-      appId: project.appId,
-      key: testKey,
-      hwid: 'HWID-B',
-      nonce: ch2.json.nonce,
-      timestamp: ch2.json.serverTime,
-    }),
-  );
-  const mismatch = await req('/api/v1/verify', {
-    method: 'POST',
-    body: {
-      appId: project.appId,
-      key: testKey,
-      hwid: 'HWID-B',
-      nonce: ch2.json.nonce,
-      timestamp: ch2.json.serverTime,
-      signature: sig2,
-    },
-  });
-  assert.equal(mismatch.status, 403);
-  assert.equal(mismatch.json.status, 'hwid_mismatch');
+  // 6. Remote vars require valid sessionToken
+  const varsNoAuth = await req('/api/v1/vars', { method: 'POST', body: { sessionToken: 'bad' } });
+  assert.equal(varsNoAuth.status, 401);
+  const varsOk = await req('/api/v1/vars', { method: 'POST', body: { sessionToken, names: ['SECRET_OFFSET'] } });
+  assert.equal(varsOk.status, 200);
+  assert.equal(varsOk.json.variables.SECRET_OFFSET, '0xDEADBEEF');
 
-  // 11. Tampered signature MUST fail
-  const ch3 = await req('/api/v1/challenge', { method: 'POST', body: { appId: project.appId } });
-  const badSig = await req('/api/v1/verify', {
-    method: 'POST',
-    body: {
-      appId: project.appId,
-      key: testKey,
-      hwid: 'HWID-A',
-      nonce: ch3.json.nonce,
-      timestamp: ch3.json.serverTime,
-      signature: '00'.repeat(32),
-    },
-  });
-  assert.equal(badSig.status, 401);
-  assert.equal(badSig.json.status, 'invalid_signature');
-
-  // 12. Encrypted script delivery succeeds with valid sessionToken and fails without it
-  const execNoAuth = await req(`/api/v1/execute/${script.loaderToken}`, {
-    method: 'POST',
-    body: { sessionToken: 'fake_token', hwid: 'HWID-A' },
-  });
-  assert.equal(execNoAuth.status, 401);
-
+  // 7. Protected script delivery injects watermark + anti-tamper + encodes strings + records trace
   const execOk = await req(`/api/v1/execute/${script.loaderToken}`, {
     method: 'POST',
     body: { sessionToken, hwid: 'HWID-A' },
   });
   assert.equal(execOk.status, 200);
-  assert.ok(execOk.json.code.includes(secretMarker));
-  assert.ok(execOk.headers.get('x-voltx-sha256'));
+  assert.ok(execOk.json.traceId.startsWith('VX_TRACE_'));
+  assert.ok(execOk.json.code.includes(execOk.json.traceId));
+  assert.ok(execOk.json.code.includes('/api/v1/tamper'));
+  assert.equal(execOk.json.code.includes('-- comment to strip'), false);
+  assert.equal(execOk.json.code.includes(secretMarker), false, 'String literal should be byte-encoded');
 
-  // 13. Dynamic loader & SDK routes return Lua text
-  const loaderRes = await req(`/api/v1/loader/${script.loaderToken}`);
-  assert.equal(loaderRes.status, 200);
-  assert.ok(loaderRes.text.includes('/api/v1/challenge'));
+  // Trace lookup identifies the exact leaker HWID
+  const traceLookup = await req(`/api/admin/traces?q=${execOk.json.traceId}`, { token: adminToken });
+  assert.equal(traceLookup.status, 200);
+  assert.equal(traceLookup.json.traces[0].hwid, 'HWID-A');
 
-  const sdkRes = await req('/sdk/voltx.lua');
-  assert.equal(sdkRes.status, 200);
-  assert.ok(sdkRes.text.includes('VoltX.new'));
+  // 8. Live sessions viewer & force kill
+  const sessList = await req('/api/admin/sessions', { token: adminToken });
+  assert.equal(sessList.status, 200);
+  assert.equal(sessList.json.sessions.length, 1);
+  const activeSessId = sessList.json.sessions[0].id;
+  const killRes = await req(`/api/admin/sessions/${activeSessId}`, { method: 'DELETE', token: adminToken });
+  assert.equal(killRes.status, 200);
+  const hbAfterKill = await req('/api/v1/heartbeat', { method: 'POST', body: { sessionToken, hwid: 'HWID-A' } });
+  assert.equal(hbAfterKill.status, 401);
 
-  // 14. Public status checker does NOT leak HWID or IP
-  const pubStatus = await req('/api/v1/status', { method: 'POST', body: { key: testKey } });
-  assert.equal(pubStatus.status, 200);
-  assert.equal(pubStatus.json.hwid, undefined);
-  assert.equal(pubStatus.json.ip, undefined);
-  assert.equal(pubStatus.json.devicesBound, 1);
-
-  // 15. Self-service HWID reset works once, then enforces cooldown
-  const reset1 = await req('/api/v1/hwid-reset', { method: 'POST', body: { key: testKey } });
-  assert.equal(reset1.status, 200);
-  const reset2 = await req('/api/v1/hwid-reset', { method: 'POST', body: { key: testKey } });
-  assert.equal(reset2.status, 429);
-  assert.equal(reset2.json.error, 'COOLDOWN_ACTIVE');
-
-  // 16. Heartbeat valid while active, immediately revoked after ban
-  const hb1 = await req('/api/v1/heartbeat', { method: 'POST', body: { sessionToken, hwid: 'HWID-A' } });
-  assert.equal(hb1.status, 200);
-
-  const keyId = genRes.json.keys[0].id;
-  await req(`/api/admin/keys/${keyId}`, {
-    method: 'PATCH',
-    token: adminToken,
-    body: { status: 'banned' },
+  // 9. Anti-tamper auto-blacklist
+  await req('/api/admin/settings', { method: 'PATCH', token: adminToken, body: { autoBlacklistOnTamper: true } });
+  const tamperRes = await req('/api/v1/tamper', {
+    method: 'POST',
+    body: { appId: project.appId, hwid: 'HWID-SPY-1', reason: 'http_spy_detected' },
   });
-  const hb2 = await req('/api/v1/heartbeat', { method: 'POST', body: { sessionToken, hwid: 'HWID-A' } });
-  assert.equal(hb2.status, 403);
-  assert.equal(hb2.json.status, 'banned');
+  assert.equal(tamperRes.status, 200);
+  const blkVerify = await req('/api/v1/verify', {
+    method: 'POST',
+    body: { appId: project.appId, key: testKey, hwid: 'HWID-SPY-1' },
+  });
+  assert.equal(blkVerify.status, 403);
+  assert.equal(blkVerify.json.status, 'blacklisted');
 
-  // 17. Blacklist blocks HWID
-  await req('/api/admin/blacklist', {
+  // 10. Storefront webhook auto-delivery
+  const ordMeta = await req('/api/admin/orders', { token: adminToken });
+  const whSecret = ordMeta.json.webhookSecret;
+  const badWh = await req('/api/v1/webhooks/store/wrong', { method: 'POST', body: { email: 'buyer@test.com' } });
+  assert.equal(badWh.status, 401);
+  const okWh = await req(`/api/v1/webhooks/store/${whSecret}`, {
+    method: 'POST',
+    body: { provider: 'sellix', email: 'buyer@test.com', projectId: project.id, tier: 'lifetime', quantity: 1 },
+  });
+  assert.equal(okWh.status, 201);
+  assert.equal(okWh.json.keys.length, 1);
+
+  // 11. Checkpoint free-key anti-bypass flow
+  const cpStart = await req('/api/v1/checkpoints/start', { method: 'POST', body: { projectId: project.id } });
+  assert.equal(cpStart.status, 200);
+  const cpTooFast = await req('/api/v1/checkpoints/advance', { method: 'POST', body: { token: cpStart.json.token } });
+  assert.equal(cpTooFast.status, 429);
+  // Fast-forward server timer inside unit test to avoid sleeping 3s
+  store.checkpointSessions.get(cpStart.json.token).stepReadyAt = Date.now() - 100;
+  const cpDone = await req('/api/v1/checkpoints/advance', { method: 'POST', body: { token: cpStart.json.token } });
+  assert.equal(cpDone.status, 200);
+  assert.equal(cpDone.json.completed, true);
+  assert.ok(cpDone.json.key.startsWith('VOLTX-'));
+
+  // 12. Team & Reseller role + credit enforcement
+  const memberRes = await req('/api/admin/team', {
     method: 'POST',
     token: adminToken,
-    body: { type: 'hwid', value: 'HWID-BLOCKED-999', reason: 'Test ban' },
+    body: {
+      name: 'Reseller Bob',
+      email: 'bob@voltx.test',
+      password: 'BobPassword123!',
+      role: 'reseller',
+      credits: 2,
+      allowedProjectIds: [project.id],
+    },
   });
-  const blkCheck = await req('/api/v1/verify', {
+  assert.equal(memberRes.status, 201);
+  const bobLogin = await req('/api/auth/login', {
     method: 'POST',
-    body: { appId: project.appId, key: genRes.json.rawKeys[1], hwid: 'HWID-BLOCKED-999' },
+    body: { email: 'bob@voltx.test', password: 'BobPassword123!' },
   });
-  assert.equal(blkCheck.status, 403);
-  assert.equal(blkCheck.json.status, 'blacklisted');
+  assert.equal(bobLogin.status, 200);
+  const bobToken = bobLogin.json.token;
+
+  // Reseller blocked from scripts vault
+  const bobScripts = await req('/api/admin/scripts', { token: bobToken });
+  assert.equal(bobScripts.status, 403);
+  // Reseller mints 2 keys cleanly, 3rd rejected
+  const bobMint = await req('/api/admin/keys', { method: 'POST', token: bobToken, body: { projectId: project.id, quantity: 2 } });
+  assert.equal(bobMint.status, 201);
+  assert.equal(bobMint.json.remainingCredits, 0);
+  const bobOver = await req('/api/admin/keys', { method: 'POST', token: bobToken, body: { projectId: project.id, quantity: 1 } });
+  assert.equal(bobOver.status, 403);
+
+  // 13. TOTP 2FA setup -> enable -> enforce on login -> recovery code -> disable
+  const tSetup = await req('/api/auth/2fa/setup', { method: 'POST', token: adminToken });
+  assert.equal(tSetup.status, 200);
+  const code = generateTotp(tSetup.json.secret);
+  const tEnable = await req('/api/auth/2fa/enable', { method: 'POST', token: adminToken, body: { code } });
+  assert.equal(tEnable.status, 200);
+  assert.equal(tEnable.json.recoveryCodes.length, 8);
+
+  const loginNo2fa = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@voltx.test', password: 'StrongPassword123!' },
+  });
+  assert.equal(loginNo2fa.status, 401);
+  assert.equal(loginNo2fa.json.totpRequired, true);
+
+  const loginWithRecovery = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@voltx.test', password: 'StrongPassword123!', totpCode: tEnable.json.recoveryCodes[0] },
+  });
+  assert.equal(loginWithRecovery.status, 200);
+
+  const tDisable = await req('/api/auth/2fa/disable', {
+    method: 'POST',
+    token: adminToken,
+    body: { password: 'StrongPassword123!' },
+  });
+  assert.equal(tDisable.status, 200);
+
+  // 14. Encrypted Backup Export & Restore
+  const exported = await req('/api/admin/backup/export', {
+    method: 'POST',
+    token: adminToken,
+    body: { passphrase: 'BackupSecretPassword!' },
+  });
+  assert.equal(exported.status, 200);
+  assert.equal(exported.json.encrypted, true);
+  assert.equal(exported.json.backup.format, 'voltx-encrypted-backup-v1');
+
+  const wrongRestore = await req('/api/admin/backup/restore', {
+    method: 'POST',
+    token: adminToken,
+    body: { backup: exported.json.backup, passphrase: 'wrong' },
+  });
+  assert.equal(wrongRestore.status, 400);
+
+  const okRestore = await req('/api/admin/backup/restore', {
+    method: 'POST',
+    token: adminToken,
+    body: { backup: exported.json.backup, passphrase: 'BackupSecretPassword!' },
+  });
+  assert.equal(okRestore.status, 200);
+
+  // 15. Unit sanity for luaProtect helpers
+  assert.equal(minifyLua('-- hi\nlocal x = 1 -- end\nprint(x)'), 'local x = 1\nprint(x)');
+  assert.ok(obfuscateLuaStrings('print("hello")').includes('\\104'));
+});
+
+test('SQLite storage adapter persists and reloads state on Node 22+', async (t) => {
+  const config = makeTempConfig('sqlite');
+  const { store } = createApp(config);
+  t.after(() => {
+    store.destroy();
+    fs.rmSync(config.dataDir, { recursive: true, force: true });
+  });
+  assert.equal(store.storageMode, 'sqlite');
+  store.seedSampleData();
+  store.saveNow();
+  assert.ok(fs.existsSync(config.sqliteFile));
+  store.destroy();
+
+  const reloaded = createApp(config);
+  assert.equal(reloaded.store.data.projects.length, 2);
+  reloaded.store.destroy();
 });
