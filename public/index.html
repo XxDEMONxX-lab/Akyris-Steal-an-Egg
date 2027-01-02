@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Volt X — Advanced Lua Auth &amp; Licensing System</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="description" content="Volt X is an advanced Lua and Luau authentication system featuring challenge-nonce anti-replay, HMAC-SHA256 signing, HWID binding, AES-256-GCM encrypted script delivery, and real-time console telemetry." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container site-header-inner">
+      <a href="/" class="brand" aria-label="Volt X Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+          </svg>
+        </span>
+        <span>Volt <span class="brand-x">X</span></span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#features">Security</a>
+        <a href="#checker">Key Checker</a>
+        <a href="#integration">API Reference</a>
+        <a href="/sdk/voltx.lua" target="_blank" rel="noopener">Lua SDK</a>
+      </nav>
+
+      <div class="header-actions">
+        <a href="#checker" class="btn btn-secondary btn-sm">Check Key</a>
+        <a href="/dashboard" class="btn btn-primary btn-sm" id="nav-console-btn">Admin Console</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="hero-eyebrow">Lua / Luau Licensing Engine v2.0</span>
+          <h1>Cryptographic licensing built for Lua scripts.</h1>
+          <p class="hero-subtitle">
+            Volt X pairs single-use challenge nonces, HMAC-SHA256 request signing, multi-device HWID binding, and AES-256-GCM encrypted payload delivery behind one fast self-hosted console.
+          </p>
+          <div class="hero-cta">
+            <a href="/dashboard" class="btn btn-primary btn-lg" id="hero-console-cta">Open Admin Console</a>
+            <a href="#checker" class="btn btn-secondary btn-lg">Verify a License Key</a>
+          </div>
+          <div class="hero-meta">
+            <div>
+              <span class="hero-stat-label">API Status</span>
+              <span class="hero-stat-value" id="hero-status">
+                <span class="status-dot"></span>Checking...
+              </span>
+            </div>
+            <div>
+              <span class="hero-stat-label">Payload Cipher</span>
+              <span class="hero-stat-value">AES-256-GCM</span>
+            </div>
+            <div>
+              <span class="hero-stat-label">Signing</span>
+              <span class="hero-stat-value">HMAC-SHA256</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-window" aria-label="Lua client integration preview">
+          <div class="code-window-bar">
+            <div class="code-tabs" role="tablist">
+              <button type="button" class="code-tab active" data-tab="luau" role="tab" aria-selected="true">loader.lua</button>
+              <button type="button" class="code-tab" data-tab="sdk" role="tab" aria-selected="false">voltx_sdk.lua</button>
+              <button type="button" class="code-tab" data-tab="curl" role="tab" aria-selected="false">verify.sh</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="copy-preview-btn">Copy</button>
+          </div>
+          <pre><code id="preview-code"></code></pre>
+          <div class="code-window-foot">
+            <span id="preview-foot-left">Anti-replay nonce + HWID binding</span>
+            <span id="preview-foot-right">POST /api/v1/verify</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Architecture</span>
+          <h2>Hardened from handshake to runtime heartbeat.</h2>
+          <p>Every authentication request passes layered cryptographic, device, and policy checks before a single line of protected Lua is released.</p>
+        </div>
+
+        <div class="feature-columns">
+          <article class="feature-item">
+            <span class="feature-num">01 / ANTI-REPLAY</span>
+            <h3>Single-Use Challenge Nonces</h3>
+            <p>Clients request a short-lived nonce from <code>/api/v1/challenge</code> before authenticating. Replayed packets and stale timestamps are dropped immediately.</p>
+          </article>
+
+          <article class="feature-item">
+            <span class="feature-num">02 / INTEGRITY</span>
+            <h3>HMAC-SHA256 Signatures</h3>
+            <p>Per-project secrets sign both client requests and server responses using constant-time verification to detect tampering or spoofed auth servers.</p>
+          </article>
+
+          <article class="feature-item">
+            <span class="feature-num">03 / ENCRYPTION</span>
+            <h3>AES-256-GCM Script Vault</h3>
+            <p>Hosted Lua payloads remain encrypted at rest and are decrypted only after presenting an active, HWID-matched <code>sessionToken</code>.</p>
+          </article>
+
+          <article class="feature-item">
+            <span class="feature-num">04 / DEVICE CONTROL</span>
+            <h3>HWID Binding &amp; Cooldowns</h3>
+            <p>Lock keys to one or more hardware fingerprints, reset bindings from the dashboard, or let users self-reset on a configurable cooldown timer.</p>
+          </article>
+
+          <article class="feature-item">
+            <span class="feature-num">05 / REVOCATION</span>
+            <h3>Live Session Heartbeats</h3>
+            <p>Pause, ban, or delete a key and connected loaders receive a revocation signal on their next heartbeat check.</p>
+          </article>
+
+          <article class="feature-item">
+            <span class="feature-num">06 / DEFENSE</span>
+            <h3>Blacklist, Rate Limits &amp; Alerts</h3>
+            <p>Block HWIDs, IPs, or key labels with expiration rules, sliding-window rate limits, structured audit logs, and Discord webhook alerts.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="checker">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Self-Service Portal</span>
+          <h2>Check license status or reset HWID.</h2>
+          <p>Look up a key's tier, expiration date, and bound device slots without exposing sensitive telemetry, or trigger a cooldown-guarded HWID reset.</p>
+        </div>
+
+        <div class="checker-panel">
+          <form id="key-checker-form">
+            <div class="field" style="margin-bottom: 14px;">
+              <label for="checker-key-input">License Key</label>
+              <input
+                id="checker-key-input"
+                type="text"
+                class="input mono"
+                placeholder="VOLTX-XXXX-XXXX-XXXX-XXXX"
+                autocomplete="off"
+                required
+              />
+            </div>
+            <div class="form-row" style="flex-wrap: wrap;">
+              <button type="submit" class="btn btn-primary" id="checker-submit-btn">Check Status</button>
+              <button type="button" class="btn btn-secondary" id="checker-reset-btn">Reset HWID</button>
+            </div>
+            <p class="hint" style="margin: 14px 0 0;">
+              Self-service HWID resets follow each project's cooldown window and require an active, unbanned license.
+            </p>
+            <div id="checker-feedback" style="margin-top: 14px;"></div>
+          </form>
+
+          <div class="checker-result" id="checker-result">
+            <div style="color: var(--text-muted); font-size: 13.5px;">
+              Enter a license key on the left to inspect its status, tier, expiration, and bound device count.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="integration">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">API Reference</span>
+          <h2>Clean REST endpoints for any Lua runtime.</h2>
+          <p>Works with Roblox Luau loaders, standalone Lua 5.1–5.4 clients, Discord bots, and custom reseller storefronts.</p>
+        </div>
+
+        <div class="api-table-wrap table-scroll">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Endpoint</th>
+                <th>Purpose</th>
+                <th>Protection</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="method-pill method-get">GET</span></td>
+                <td class="mono">/api/v1/health</td>
+                <td>Live operational status, maintenance state, and server timestamp</td>
+                <td>Public</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-post">POST</span></td>
+                <td class="mono">/api/v1/challenge</td>
+                <td>Issue a single-use anti-replay nonce bound to <code>appId</code></td>
+                <td>Rate-limited</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-post">POST</span></td>
+                <td class="mono">/api/v1/verify</td>
+                <td>Validate key, HWID, blacklist, and optional HMAC-SHA256 signature</td>
+                <td>Nonce + HMAC</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-post">POST</span></td>
+                <td class="mono">/api/v1/heartbeat</td>
+                <td>Confirm an active <code>sessionToken</code> has not been paused or banned</td>
+                <td>Session token</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-post">POST</span></td>
+                <td class="mono">/api/v1/hwid-reset</td>
+                <td>Self-service HWID reset respecting project cooldown hours</td>
+                <td>Cooldown + Rate-limit</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-get">GET</span></td>
+                <td class="mono">/api/v1/loader/:token</td>
+                <td>Serve dynamic Luau bootstrap loader for a hosted script</td>
+                <td>Loader token</td>
+              </tr>
+              <tr>
+                <td><span class="method-pill method-post">POST</span></td>
+                <td class="mono">/api/v1/execute/:token</td>
+                <td>Deliver decrypted Lua payload with SHA-256 integrity header</td>
+                <td>Session + HWID</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <div class="brand" style="font-size: 15px;">
+        <span class="brand-mark" style="width: 24px; height: 24px;" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+          </svg>
+        </span>
+        <span>Volt <span class="brand-x">X</span></span>
+      </div>
+      <div style="display: flex; gap: 20px; align-items: center;">
+        <a href="/dashboard">Admin Console</a>
+        <a href="/sdk/voltx.lua" target="_blank" rel="noopener">Official SDK</a>
+        <span id="footer-status" class="mono" style="font-size: 12px;">v2.0.0</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/js/landing.js"></script>
+</body>
+</html>
